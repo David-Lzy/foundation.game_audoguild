@@ -40,6 +40,27 @@ class PanelReplay(Frame):
         return matches if not line or len(matches) == 1 else []
 
 
+@pytest.mark.parametrize(("title", "button", "color", "expected"), [
+    ("斷開連接", "重新登入", "#f1f3eb", True),
+    ("Disconnected", "Re-login", "#f1f3eb", True),
+    ("Connection lost", "Reconnect", "#f1f3eb", True),
+    ("Disconnected", "Cancel", "#f1f3eb", False),
+    ("Fleet Rating", "Reconnect", "#f1f3eb", False),
+    ("斷開連接", "重新登入", "#aac6c5", False),
+])
+def test_disconnect_requires_the_heading_and_reconnect_button(title, button, color, expected):
+    frame = PanelReplay(get_profile().templates_dir,
+                        [(title, (892, 379, 1026, 411)), (button, (905, 715, 1016, 742))],
+                        blocks=[((824, 693, 1096, 757), color)])
+    assert frame.disconnected() is expected
+
+
+def test_disconnect_check_skips_ocr_on_normal_frames():
+    frame = PanelReplay(get_profile().templates_dir)
+    frame.reader = type("UnexpectedOCR", (), {"read": lambda *_a, **_kw: pytest.fail("unexpected OCR")})()
+    assert not frame.disconnected()
+
+
 class EnglishRunReplay:
     def __init__(self, completion="repair_icon"):
         self.assets = get_profile().templates_dir

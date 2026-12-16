@@ -35,7 +35,7 @@ def test_packaged_entry_dispatches_worker_flags(monkeypatch, args):
     assert desktop.main(args) == 7
 
 
-@pytest.mark.parametrize("args", [[], ["--english"]])
+@pytest.mark.parametrize("args", [[], ["--english"], ["--levy"]])
 def test_packaged_entry_dispatches_desktop(monkeypatch, args):
     monkeypatch.setattr(tribute_ui, "main", lambda actual: 3 if actual == args else 99)
     assert desktop.main(args) == 3

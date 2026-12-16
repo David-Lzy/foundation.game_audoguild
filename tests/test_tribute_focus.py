@@ -6,14 +6,15 @@ import pytest
 
 from foundation_assistant import tribute_cycle as mod, tribute_loop as loop_mod
 from foundation_assistant.games import get_profile
-from foundation_assistant.tribute_loop import RetryBeforeInput, Stop, TributeLoop
+from foundation_assistant.tribute_loop import GameDisconnected, RetryBeforeInput, Stop, TributeLoop
+from foundation_assistant.tribute_loop_vision import RepairView
 from foundation_assistant.win.window import GameWindow, Rect
 
 
 class TestHost:
     __test__ = False
 
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, *, mock_frames=True):
         self.now = 0.0
         self.fg = 103
         self.iconic = False
@@ -32,7 +33,8 @@ class TestHost:
         monkeypatch.setattr(mod, "time", clock)
         monkeypatch.setattr(loop_mod, "time", clock)
         monkeypatch.setattr(mod, "find_game_window", lambda *_: self.current)
-        monkeypatch.setattr(mod, "Frame", lambda image, *_: image)
+        if mock_frames:
+            monkeypatch.setattr(mod.CycleDesktop, "_checked_frame", lambda _, image: image)
         monkeypatch.setattr(mod, "capture_window", lambda _: "game pixels")
         monkeypatch.setattr(mod.win32api, "GetAsyncKeyState", lambda key: 0x8000 if key in self.keys else 0)
         monkeypatch.setattr(mod.win32api, "GetLastInputInfo", lambda: self.last_input)
@@ -132,6 +134,22 @@ def test_discards_pixels_if_focus_switches_during_capture(monkeypatch):
     monkeypatch.setattr(mod, "capture_window", capture)
     assert desktop.frame() == "new game pixels"
     assert len(host.attempts) == 1 and not host.inputs
+
+
+def test_disconnect_during_settlement_aborts_without_waiting_or_clicking(monkeypatch):
+    host = TestHost(monkeypatch, mock_frames=False)
+    frames = iter([
+        SimpleNamespace(disconnected=lambda: False, repair_view=lambda: RepairView(None)),
+        SimpleNamespace(disconnected=lambda: True),
+    ])
+    monkeypatch.setattr(loop_mod, "Frame", lambda *_: next(frames))
+    desktop = host.desktop()
+    loop = TributeLoop(desktop, clock=lambda: host.now, log=lambda _: None)
+    with pytest.raises(GameDisconnected) as error:
+        loop.wait_battle_end("Captain", 3, 0, 480, repair_already_visible=False)
+    assert error.value.code == "game_disconnected"
+    assert host.now == pytest.approx(0.8)
+    assert desktop._observed_input is None and not host.inputs
 
 
 def test_input_change_after_capture_rejects_the_point_before_moving(monkeypatch):

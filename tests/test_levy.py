@@ -1,0 +1,519 @@
+"""Offline desktop replay. No account screenshots, real windows or mouse input."""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import json
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+from PIL import Image
+import pytest
+
+from foundation_assistant import tribute_cycle
+from foundation_assistant.games import get_profile
+from foundation_assistant.levy_cycle import LevyRunner
+from foundation_assistant.levy_vision import Joint, LevyView, seconds
+from foundation_assistant.tribute_cycle import CycleError, CycleOptions, LevyOptions
+from foundation_assistant.tribute_loop import GameDisconnected, ObservationTimeout, TributeLoop
+from foundation_assistant.tribute_loop_vision import Frame
+
+
+class Scene(Frame):
+    """Recompose small recognition anchors and stub only the OCR text."""
+    def __init__(self):
+        super().__init__(Image.new("RGB", (1920, 1080)), get_profile().templates_dir)
+        self.lines = {}
+
+    def add(self, name, x, y, directory="tribute_loop/levy"):
+        with Image.open(self.templates / directory / (name + ".png")) as template:
+            pixels = cv2.cvtColor(np.asarray(template.convert("RGB")), cv2.COLOR_RGB2BGR)
+        height, width = pixels.shape[:2]
+        self.bgr[y:y+height, x:x+width] = pixels
+        return self
+
+    def line(self, box):
+        return self.lines.get(box, "")
+
+    def star_map(self, *, group=False, selected=True, star=False, busy=False):
+        self.add("map_search", 1863, 720, "tribute_loop")
+        self.add("map_avatar", 17, 25, "tribute_loop")
+        self.add("fleet", 33, 419).add("gold", 1854, 649).add("nebula", 1860, 798)
+        if group:
+            self.add("group", 15, 217)
+        else:
+            self.add("single", 60, 217)
+        self.add("first", 16, 251).add("flag", 1857, 575)
+        if selected:
+            self.bgr[246:249, 20:90] = (168, 254, 127)
+        if busy:
+            self.add("moving", 16, 251)
+        if star:
+            self.add("spark", 1868, 610)
+        return self
+
+    def target(self, level="等級30", cost="10"):
+        self.add("vessel", 1049, 467)
+        self.bgr[684:739, 962:1284] = (55, 64, 162)
+        self.add("attack", 1094, 688)
+        self.lines[(1046, 500, 1120, 529)] = level
+        self.lines[(1121, 711, 1155, 739)] = cost
+        return self
+
+    def war(self, slots="1/16", timer="04:14", join_offset=0, *, fighting=False):
+        self.add("war", 919, 9).add("mail_back_button", 555, 15, "")
+        self.add("joint", 1174, 276).add("joint_icon", 1190, 179)
+        if fighting:
+            self.add("fighting", 596, 162)
+        else:
+            self.add("preparing", 620, 162)
+            self.lines[(685, 159, 766, 192)] = timer
+        self.bgr[310+join_offset:354+join_offset, 1153:1287] = (116, 223, 255)
+        self.add("join", 1192, 318 + join_offset)
+        self.lines[(1074, 250, 1126, 279)] = slots
+        return self
+
+    def dispatch(self, *, recall=False, timer="02:30", selected=True, count="1/2"):
+        dy = -67 if recall else 0
+        self.add("dispatch", 693, 946 + dy)
+        if selected:
+            self.bgr[938+dy:941+dy, 706:798] = (192, 251, 255)
+            self.bgr[1037+dy:1040+dy, 706:798] = (192, 251, 255)
+        if recall:
+            self.add("recall_heading", 594, 667).add("recall_number", 685, 723)
+            self.bgr[762:818, 583:921] = (116, 223, 255)
+            self.add("recall_confirm", 722, 774)
+            self.lines[(777, 720, 829, 754)] = count
+        else:
+            self.add("ap_icon", 1840, 22).add("rating", 579, 711).add("sail", 695, 769)
+            self.bgr[831:889, 585:922] = (116, 223, 255)
+            self.add("join_confirm", 724, 837)
+            self.lines[(688, 796, 820, 831)] = timer
+            self.lines[(754, 860, 786, 886)] = "30"
+        return self
+
+    def missing(self, message="目前星系找不到目標"):
+        self.lines[(580, 313, 1340, 359)] = message
+        return self
+
+
+def test_map_and_star_require_both_the_right_surface_and_signal():
+    f = Scene().star_map()
+    view = LevyView(f)
+    assert view.gold() == (1879, 673) and view.nebula() == (1878, 812)
+    assert view.ready() and not view.star()
+    f.add("spark", 1868, 532)  # unrelated sparkle above the flag
+    assert not view.star()
+    f.add("spark", 1868, 610)
+    assert view.star() == (1876, 591)
+    f.bgr[414:450, 20:90] = 0  # no Traditional Chinese fleet label
+    assert not LevyView(f).ready()
+    f.bgr[720:764, 1850:1915] = 0
+    assert not LevyView(f).star()
+    assert LevyView(Scene().star_map(group=True)).switch_single() == (79, 229)
+
+
+def test_exact_target_level_cost_and_first_ship():
+    f = Scene().star_map().target()
+    assert LevyView(f).attack() == (1124, 713)
+    assert not LevyView(f.target(level="等級130")).attack()
+    assert not LevyView(f.target(cost="30")).attack()
+    assert not LevyView(Scene().star_map(group=True).target()).attack()
+    assert not LevyView(Scene().star_map(selected=False).target()).attack()
+    busy = LevyView(Scene().star_map(busy=True).target())
+    assert busy.first().deployed and not busy.attack()
+    f.target()
+    f.bgr[467:496, 1049:1194] = 0
+    assert not LevyView(f).attack()
+
+
+def test_joint_requires_eligibility_and_same_row():
+    assert LevyView(Scene().war()).joints() == [Joint((1219, 333), 254)]
+    for fields in (dict(slots="16/16"), dict(timer="00:02"), dict(timer="12:60"),
+                   dict(join_offset=226), dict(slots="?/16")):
+        assert not LevyView(Scene().war(**fields)).joints()
+    f = Scene().war()
+    f.bgr[276:301, 1174:1300] = 0  # other rally with the same yellow button
+    assert not LevyView(f).joints()
+    assert seconds("00:00") == 0 and seconds("1:07") == 67 and seconds("10") is None
+
+
+def test_ongoing_joint_requires_explicit_battle_status_not_just_an_absent_timer():
+    f = Scene().war(fighting=True)
+    assert LevyView(f).joints() == [Joint((1219, 333), None)]
+    f.bgr[162:189, 596:684] = 0
+    assert not LevyView(f).joints()
+    assert not LevyView(Scene().war(timer="")).joints()
+    for fields in (dict(slots="16/16"), dict(slots="?/16"), dict(join_offset=226)):
+        assert not LevyView(Scene().war(fighting=True, **fields)).joints()
+    f = Scene().war(fighting=True)
+    f.bgr[276:301, 1174:1300] = 0  # unrelated battle with an enabled Join button
+    assert not LevyView(f).joints()
+    f = Scene().war(fighting=True)
+    f.bgr[310:354, 1153:1192] = 120
+    assert not LevyView(f).joints()
+
+
+def test_confirm_only_selected_first_slot_and_nonempty_teleport_quota():
+    assert LevyView(Scene().dispatch()).join_confirm() == (755, 861)
+    f = Scene().dispatch()
+    f.lines[(754, 860, 786, 886)] = "50"
+    assert not LevyView(f).join_confirm()
+    f = Scene().dispatch(recall=True)
+    f.bgr[:, 844:936] = f.bgr[:, 706:798]
+    assert not LevyView(f).recall_confirm()
+    assert not LevyView(Scene().dispatch(selected=False)).join_confirm()
+    assert not LevyView(Scene().dispatch()).recall_confirm()
+    for fields in (dict(count="0/2"), dict(count="?/2"), dict(selected=False)):
+        assert not LevyView(Scene().dispatch(recall=True, **fields)).recall_confirm()
+    assert LevyView(Scene().dispatch(recall=True)).recall_confirm() == (753, 792)
+
+
+def test_recall_only_from_positive_evidence():
+    f = Scene().star_map()
+    assert not LevyView(f).missing_target()
+    assert not LevyView(f.missing("找不到玩家")).missing_target()
+    assert LevyView(f.missing()).missing_target()
+    f.bgr[309:365, 565:1355] = 255
+    assert not LevyView(f).missing_target()
+    assert not LevyView(Scene().add("base", 1852, 856)).station()
+    assert not LevyView(Scene().add("choose", 560, 230)).planet()
+    assert not LevyView(Scene().add("recall", 880, 564)).recall_menu()
+
+
+def test_displaced_toast_must_be_centered_and_high_confidence():
+    f = Scene().star_map()
+    hit = SimpleNamespace(text="附近未搜尋到至高教徵繳艦", confidence=0.99,
+                          box=[(258, 30), (530, 30), (530, 60), (258, 60)])
+    f.reader = SimpleNamespace(read=lambda _area: [hit])
+    assert LevyView(f).missing_target()
+    hit.confidence = 0.45
+    assert not LevyView(f).missing_target()
+    hit.confidence = 0.99
+    hit.box = [(15, 30), (287, 30), (287, 60), (15, 60)]
+    assert not LevyView(f).missing_target()
+
+
+def cli(*flags):
+    parser = argparse.ArgumentParser()
+    tribute_cycle.add_parser(parser.add_subparsers())
+    args = parser.parse_args(["tribute-cycle", *flags])
+    return args.func(args)
+
+
+def test_plan_and_cli_options_serialize_without_old_task_or_inputs(monkeypatch, capsys):
+    monkeypatch.setattr(tribute_cycle, "_live", lambda *_: pytest.fail("unexpected input"))
+    cfg = CycleOptions("", levy=LevyOptions(priority=False, auto_refill=False, recall_limit=1),
+                       total_rallies=2, strict_count=True)
+    assert "--level" not in cfg.arguments() and "--batch-size" not in cfg.arguments()
+    assert cli(*cfg.arguments()) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["activity"] == "levy" and plan["level"] == 30 and plan["flagship"] == 1
+    assert plan["size"] == [1920, 1080] and plan["total_rallies"] == 2
+    assert plan["recall_limit"] == 1 and not plan["priority"] and not plan["auto_refill"]
+    for flags in [("--levy", "--no-joint", "--joint-only"), ("--levy", "--recall-limit", "3"),
+                  ("--levy", "--level", "3"), ("--no-joint", "--captain", "Name"),
+                  ("--levy", "--joint-only", "--recall-limit", "1"), ()]:
+        with pytest.raises(SystemExit, match="2"):
+            cli(*flags)
+
+
+class Replay:
+    """Click by click replay, using the actual TributeLoop two-frame input guard."""
+    def __init__(self, initial, *steps, points=(98, 88, 88), **options):
+        self.current, self.steps, self.now = initial, deque(steps), 0.0
+        self.events, self.clicks = [], []
+        self.finish = False
+        self.loop = TributeLoop(self, clock=lambda: self.now)
+        readings = iter(points)
+        self.loop.read_action_points = lambda: (next(readings), 300)
+        cfg = CycleOptions("", **({"total_rallies": 1, "strict_count": True, "levy": LevyOptions(),
+                                  "repair_after_rally": False} | options))
+        self.runner = LevyRunner(self.loop, cfg, lambda key, **entry: self.events.append(key), lambda: self.finish)
+
+    def frame(self):
+        if isinstance(self.current, Exception):
+            raise self.current
+        return self.current
+
+    def pause(self, duration):
+        self.now += duration
+        assert self.now < 500, "unexpected loop"
+        if self.steps and self.steps[0][0] == "idle":
+            _, self.current = self.steps.popleft()
+
+    def click(self, point):
+        expected, self.current = self.steps.popleft()
+        assert point == expected
+        self.clicks.append(point)
+
+
+def returned():
+    return ("idle", Scene().star_map())
+
+
+def test_solo_independent_first_only():
+    game = Replay(Scene().star_map(group=True),
+                  ((79, 229), Scene().star_map(selected=False)),
+                  ((56, 274), Scene().star_map()),
+                  ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned())
+    result = game.runner.run()
+    assert (result.solo, result.joint, result.ap) == (1, 0, 88)
+    assert game.events.count("round_confirmed") == 1 and not game.steps
+
+
+def test_star_preempts_even_an_open_target_and_first_ship_is_reselected():
+    game = Replay(Scene().star_map(),
+                  ((1879, 673), Scene().star_map(star=True).target()),
+                  ((1876, 591), Scene().war()),
+                  ((1219, 333), Scene().dispatch(selected=False)),
+                  ((748, 989), Scene().dispatch()),
+                  ((755, 861), Scene().star_map(busy=True)), returned(), points=(98, 68, 68))
+    result = game.runner.run()
+    assert result.joint == 1 and result.solo == 0 and not game.steps
+    assert "levy_preempt" in game.events and (1124, 713) not in game.clicks
+
+
+def test_too_late_does_not_submit_and_resumes_solo():
+    game = Replay(Scene().star_map(star=True),
+                  ((1876, 591), Scene().war(timer="01:45")),
+                  ((1219, 333), Scene().dispatch(timer="02:00")),
+                  ((460, 470), Scene().star_map(star=True)),
+                  ((1879, 673), Scene().star_map(star=True).target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned())
+    assert game.runner.run().solo == 1 and "levy_too_late" in game.events
+
+
+def test_ongoing_joint_preempts_solo_without_inventing_a_countdown():
+    game = Replay(Scene().star_map(star=True),
+                  ((1876, 591), Scene().war(fighting=True)),
+                  ((1219, 333), Scene().dispatch(timer="")),
+                  ((755, 861), Scene().star_map(busy=True)), returned(), points=(98, 68, 68))
+    game.runner.unreachable = [1, 150]
+    result = game.runner.run()
+    assert result.joint == 1 and result.solo == 0 and not game.steps
+    assert "levy_battle_join" in game.events and "levy_no_joint" not in game.events
+    assert game.events.count("round_submitted") == game.events.count("round_confirmed") == 1
+
+
+def test_ongoing_joint_does_not_bypass_the_price_check():
+    setup = Scene().dispatch()
+    setup.lines[(754, 860, 786, 886)] = "50"
+    game = Replay(Scene().star_map(star=True),
+                  ((1876, 591), Scene().war(fighting=True)), ((1219, 333), setup))
+    with pytest.raises(ObservationTimeout):
+        game.runner.run()
+    assert "levy_battle_join" in game.events and "round_submitted" not in game.events
+    assert game.clicks == [(1876, 591), (1219, 333)]
+
+
+def test_too_far_assembly_does_not_hide_battle_in_another_row():
+    both = Scene().war(timer="01:45")
+    battle = Scene().war(fighting=True)
+    both.bgr[380:606, :] = battle.bgr[154:380, :]
+    both.lines[(1074, 476, 1126, 505)] = "1/16"
+    game = Replay(Scene().star_map(star=True),
+                  ((1876, 591), both), ((1219, 333), Scene().dispatch(timer="02:15")),
+                  ((460, 470), Scene().star_map(star=True)),
+                  ((1876, 591), both), ((1219, 559), Scene().dispatch()),
+                  ((755, 861), Scene().star_map(busy=True)), returned(), points=(98, 68, 68))
+    assert game.runner.run().joint == 1 and not game.steps
+    assert game.events.count("levy_too_late") == game.events.count("levy_battle_join") == 1
+
+
+def test_star_but_no_eligible_row_does_not_block_solo_or_click_a_neighbour():
+    game = Replay(Scene().star_map(star=True),
+                  ((1876, 591), Scene().war(join_offset=226)),
+                  ((607, 36), Scene().star_map(star=True)),
+                  ((1879, 673), Scene().star_map(star=True).target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned())
+    assert game.runner.run().solo == 1 and "levy_no_joint" in game.events
+    assert game.clicks.count((1876, 591)) == 1
+
+
+def test_refill_when_needed_once_uses_correct_threshold_and_stops_on_hard_limit():
+    game = Replay(Scene().star_map(),
+                  ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), points=(8, 320, 310, 310))
+
+    def refill(*, preview, only_if_below, allow_use):
+        assert not preview and allow_use() and only_if_below == 10
+        return True
+
+    game.loop.refill = refill
+    result = game.runner.run()
+    assert result.refills == 1 and result.solo == 1 and result.ap == 310
+    game = Replay(Scene().star_map(), points=(8,), levy=LevyOptions(auto_refill=False))
+    with pytest.raises(CycleError, match="need 10"):
+        game.runner.run()
+    assert not game.clicks
+
+
+@pytest.mark.parametrize("chooser", (False, True))
+def test_missing_target_branches_then_single_recall_and_resume(chooser):
+    menu = Scene().add("recall", 880, 564).add("port", 789, 559).add("recall_label", 887, 628)
+    planet = Scene().add("choose", 560, 230).add("planet", 575, 276)
+    station = Scene().add("galaxy_back", 16, 14).add("base", 1852, 856).add("base_label", 1852, 903)
+    game = Replay(Scene().star_map(),
+                  ((1879, 673), Scene().star_map().missing()),
+                  ((1878, 812), station),
+                  ((1873, 877), Scene().star_map().add("arrow", 932, 590)),
+                  ((959, 765), planet if chooser else menu),
+                  *([((630, 289), menu)] if chooser else []),
+                  ((909, 584), Scene().dispatch(recall=True)),
+                  ((753, 792), Scene().star_map()),
+                  ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), levy=LevyOptions(recall_limit=1))
+    result = game.runner.run()
+    assert result.recalls == result.solo == 1 and not game.steps
+    with pytest.raises(CycleError, match="levy_missing"):
+        game.runner._recall()
+
+
+@pytest.mark.parametrize("timeout", (False, True))
+def test_lost_target_searches_again_without_accidental_recall(timeout):
+    missing = Scene().star_map() if timeout else Scene().star_map().missing()
+    game = Replay(Scene().star_map(), ((1879, 673), missing),
+                  ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  levy=LevyOptions(recall_limit=int(timeout)))
+    result = game.runner.run()
+    assert result.solo == 1 and result.recalls == 0 and not game.steps
+    assert game.events.count("levy_search_retry") == 1 and game.events.count("round_submitted") == 1
+
+
+def test_card_moves_between_frames_only_click_the_new_stable_button(monkeypatch):
+    positions = iter([(1124, 713), (1124, 713), (1179, 702), None, (1192, 704), (1193, 705)])
+    monkeypatch.setattr(LevyView, "attack", lambda _view: next(positions))
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1193, 705), Scene().star_map(busy=True)), returned())
+    assert game.runner.run().solo == 1
+    assert game.clicks == [(1879, 673), (1193, 705)]
+
+
+def test_vanished_card_restarts_from_gold_then_accepts_star_during_backoff(monkeypatch):
+    card = Scene().star_map().target()
+    game = Replay(Scene().star_map(), ((1879, 673), card),
+                  ((1876, 591), Scene().war(fighting=True)), ((1219, 333), Scene().dispatch()),
+                  ((755, 861), Scene().star_map(busy=True)), returned(), points=(98, 68, 68))
+    positions = iter([(1124, 713), (1124, 713)])
+    monkeypatch.setattr(LevyView, "attack", lambda _view: next(positions, None))
+    def on_event(key, **data):
+        game.events.append(key)
+        if key == "levy_search_retry":
+            assert data["reason"] == "unstable"
+            game.current = Scene().star_map(star=True)
+    game.runner.emit = on_event
+    result = game.runner.run()
+    assert result.joint == 1 and result.solo == 0 and not game.steps
+    assert game.clicks.count((1879, 673)) == 1 and game.events.count("round_submitted") == 1
+
+
+def test_repeated_misses_respect_stop_time_and_do_not_loop_recalls():
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().missing()),
+                  ((1879, 673), Scene().star_map().missing()), hours=5/3600,
+                  strict_count=False, total_rallies=None, points=(80, 80), levy=LevyOptions(recall_limit=2))
+    game.runner.after_recall = True
+    result = game.runner.run()
+    assert result.reason == "time_limit" and result.rallies == result.recalls == 0
+    assert game.events.count("levy_search_retry") == 2 and not game.steps
+
+
+def test_no_retry_outside_verified_map_or_after_post_submit_timeout(monkeypatch):
+    game = Replay(Scene().star_map(), ((1879, 673), Scene()))
+    with pytest.raises(ObservationTimeout):
+        game.runner.run()
+    assert "levy_search_retry" not in game.events
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned())
+    def uncertain(_kind):
+        raise ObservationTimeout("post-submit")
+    monkeypatch.setattr(game.runner, "_settle", uncertain)
+    with pytest.raises(ObservationTimeout, match="post-submit"):
+        game.runner.run()
+    assert "levy_search_retry" not in game.events and game.clicks.count((1124, 713)) == 1
+
+
+def test_unverified_order_or_disconnect_does_not_resubmit():
+    for after, error in [(Scene().star_map(), CycleError), (GameDisconnected("offline"), GameDisconnected)]:
+        game = Replay(Scene().star_map(),
+                      ((1879, 673), Scene().star_map().target()), ((1124, 713), after))
+        with pytest.raises(error):
+            game.runner.run()
+        assert game.events.count("round_submitted") == 1 and "round_confirmed" not in game.events
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), points=(98, 95))
+    with pytest.raises(CycleError) as error:
+        game.runner.run()
+    assert error.value.code == "levy_ap_mismatch"
+    assert "round_confirmed" not in game.events
+
+
+def test_verified_empty_return_triggers_new_search_without_counting_or_replaying():
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  points=(301, 301, 301, 291, 291))
+    result = game.runner.run()
+    assert result.solo == 1 and game.events.count("round_submitted") == 2 and not game.steps
+    assert game.events.count("round_no_charge") == 1 and result.ap == 291
+    assert game.events.count("round_confirmed") == 1
+
+
+def test_late_debit_counted_once_without_retry():
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), points=(98, 98, 88, 88))
+    assert game.runner.run().solo == 1
+    assert "levy_check_charge" in game.events and "round_no_charge" not in game.events
+    assert game.clicks.count((1124, 713)) == 1
+
+
+def test_unchanged_ap_but_uncertain_ship_does_not_trigger_another_sortie(monkeypatch):
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), points=(98, 98))
+    monkeypatch.setattr(game.runner, "_idle_after_return", lambda: False)
+    with pytest.raises(CycleError) as exc:
+        game.runner.run()
+    assert exc.value.code == "levy_ap_mismatch" and "round_no_charge" not in game.events
+
+
+def test_uncharged_joint_with_regeneration_and_wrench_repairs_then_keeps_going():
+    idle = Scene().star_map().add("map_quick_repair", 120, 300, "tribute_loop")
+    assert idle.repair_view().button is not None
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                  ((1219, 333), Scene().dispatch()), ((755, 861), Scene().star_map(busy=True)),
+                  ("idle", idle), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  points=(185, 186, 186, 176, 176), repair_after_rally=True)
+    game.loop.repair_fleet = lambda: True
+    result = game.runner.run()
+    assert (result.solo, result.joint, result.repairs) == (1, 0, 1)
+    assert game.events.count("round_no_charge") == 1 and not game.steps
+
+
+def test_stop_does_not_refill_or_leave_a_pending_order():
+    game = Replay(Scene().star_map(star=True), points=(7, 7))
+    game.finish = True
+    assert game.runner.run().reason == "requested" and not game.clicks
+    game = Replay(Scene().star_map(), points=(88, 88), total_rallies=None, strict_count=False,
+                  hours=0.0005, levy=LevyOptions(solo=False))
+    assert game.runner.run().reason == "time_limit" and not game.clicks
+
+
+def test_cleanup_never_refills_recalls_or_chases_star():
+    game = Replay(Scene().star_map(star=True),
+                  ((1879, 673), Scene().star_map(star=True).target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  strict_count=False, points=(304, 304, 294))
+    game.finish = True
+    result = game.runner.run()
+    assert result.cleanup == 1 and result.ap == 294 and result.joint == result.refills == 0
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().missing()),
+                  strict_count=False, points=(304, 304), levy=LevyOptions(recall_limit=2))
+    game.finish = True
+    with pytest.raises(CycleError, match="levy_missing"):
+        game.runner.run()
+    assert game.clicks == [(1879, 673)]

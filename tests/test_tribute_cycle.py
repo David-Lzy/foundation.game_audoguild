@@ -267,6 +267,24 @@ def test_strict_full_ap_stop_is_reported_with_readback_not_normal_completion(mon
     assert (final["event"], final["code"], final["rallies"], final["ap"]) == ("stopped", "count_limit_full_ap", 1, 343)
 
 
+def test_disconnect_leaves_the_submitted_rally_unconfirmed_in_the_event_log(monkeypatch, tmp_path):
+    parser = argparse.ArgumentParser()
+    mod.add_parser(parser.add_subparsers())
+
+    def disconnected(_cfg, _profile, emit, _owner):
+        emit("round_submitted")
+        raise mod.GameDisconnected("lost connection")
+
+    monkeypatch.setattr(mod, "_live", disconnected)
+    path = tmp_path / "events.jsonl"
+    args = parser.parse_args(["tribute-cycle", "--captain", "Test name", "--execute", "--event-log", str(path)])
+    args.profile = "foundation"
+    assert args.func(args) == 2
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [row["event"] for row in events] == ["preparing", "round_submitted", "stopped"]
+    assert events[-1]["code"] == "game_disconnected"
+
+
 def test_worker_done_event_contains_verified_ap_and_log_is_not_overwritten(monkeypatch, tmp_path):
     parser = argparse.ArgumentParser()
     mod.add_parser(parser.add_subparsers())

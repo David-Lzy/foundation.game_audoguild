@@ -7,6 +7,7 @@ import math
 import time
 from typing import Callable, Protocol, TypeVar
 
+from PIL import Image
 import win32api
 import win32con
 import win32event
@@ -30,6 +31,12 @@ T = TypeVar("T")
 
 class Stop(RuntimeError):
     """Unverified state: stop with no further inputs."""
+
+
+class GameDisconnected(Stop):
+    """The game is at its disconnect dialog; do not act on it."""
+
+    code = "game_disconnected"
 
 
 class RetryBeforeInput(RuntimeError):
@@ -122,7 +129,13 @@ class Desktop:
         self.check()
         image = capture_window(self.window)
         self.check()
-        return Frame(image, self.profile.templates_dir, self.reader)
+        return self._checked_frame(image)
+
+    def _checked_frame(self, image: Image.Image) -> Frame:
+        frame = Frame(image, self.profile.templates_dir, self.reader)
+        if frame.disconnected():
+            raise GameDisconnected("游戏显示断开连接。未自动登入或重发集结；请手动重新登入并先核对是否有未结算的集结。")
+        return frame
 
     def pause(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
@@ -178,7 +191,8 @@ class TributeLoop:
         self.clock = clock
         self.log = log
 
-    def wait(self, label: str, check: Callable[[Frame], T | None], timeout: float = 10) -> T:
+    def wait(self, label: str, check: Callable[[Frame], T | None], timeout: float = 10, *,
+             interval: float = 0.35) -> T:
         deadline = self.clock() + timeout
         while True:
             found = check(self.io.frame())
@@ -186,10 +200,11 @@ class TributeLoop:
                 return found
             if self.clock() >= deadline:
                 raise ObservationTimeout(f"没有确认到「{label}」，已停止，不盲点或重试提交。")
-            self.io.pause(min(0.35, max(0, deadline - self.clock())))
+            self.io.pause(min(interval, max(0, deadline - self.clock())))
 
     def step(self, label: str, check: Callable[[Frame], Point | None], *, timeout: float = 10,
-             before_click: Callable[[], bool] | None = None, stabilize: bool = False) -> bool:
+             before_click: Callable[[], bool] | None = None, stabilize: bool = False,
+             sample_interval: float = 0.35) -> bool:
         for attempt in range(3):
             if stabilize:
                 # Search can pan the map before the target card settles.
@@ -203,7 +218,7 @@ class TributeLoop:
                     previous = point
                     return point if matches else None
 
-                latest = self.wait(label, stable, timeout)
+                latest = self.wait(label, stable, timeout, interval=sample_interval)
             else:
                 point = self.wait(label, check, timeout)
                 latest = check(self.io.frame())

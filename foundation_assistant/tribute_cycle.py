@@ -18,8 +18,8 @@ import win32gui
 
 from foundation_assistant.games import GameProfile, get_profile
 from foundation_assistant.tribute_loop import (
-    AP_COST, DEFAULT_HUNT_RETRY_MINUTES, Desktop, RallySetupNotOpened, RallyTargetNotFound, RetryBeforeInput, Stop, TributeLoop,
-    prepare_window, single_instance,
+    AP_COST, DEFAULT_HUNT_RETRY_MINUTES, Desktop, GameDisconnected, RallySetupNotOpened, RallyTargetNotFound,
+    RetryBeforeInput, Stop, TributeLoop, prepare_window, single_instance,
 )
 from foundation_assistant.tribute_loop_vision import Frame, Point, TextReader
 from foundation_assistant.vision.screenshot import capture_window
@@ -51,6 +51,21 @@ class CycleError(Stop):
 
 
 @dataclass(frozen=True)
+class LevyOptions:
+    solo: bool = True
+    priority: bool = True
+    auto_refill: bool = True
+    recall_limit: int = 0
+
+    def __post_init__(self) -> None:
+        if not (self.solo or self.priority):
+            raise CycleError("levy_no_task")
+        if type(self.recall_limit) is not int or not 0 <= self.recall_limit <= 2 or (
+                self.recall_limit and not self.solo):
+            raise CycleError("levy_bad_limit")
+
+
+@dataclass(frozen=True)
 class CycleOptions:
     captain: str
     level: int = 3
@@ -62,10 +77,12 @@ class CycleOptions:
     total_rallies: int | None = None
     strict_count: bool = False
     hunt_retry_minutes: int | None = DEFAULT_HUNT_RETRY_MINUTES
+    levy: LevyOptions | None = None
 
     def __post_init__(self) -> None:
         nickname = self.captain.strip()
-        if not (1 <= len(nickname) <= 26 and any(char.isalnum() for char in nickname)) or nickname.startswith(("[", "【")):
+        if self.levy is None and (not (1 <= len(nickname) <= 26 and any(char.isalnum() for char in nickname))
+                                  or nickname.startswith(("[", "【"))):
             raise CycleError("invalid_captain")
         object.__setattr__(self, "captain", nickname)
         if not 1 <= self.level <= 99:
@@ -93,12 +110,21 @@ class CycleOptions:
             object.__setattr__(self, "launch_path", path)
 
     def arguments(self) -> list[str]:
-        args = [f"--captain={self.captain}", "--level", str(self.level), "--batch-size", str(self.batch_size),
-                "--result-timeout", str(self.result_timeout)]
-        if self.hunt_retry_minutes is None:
-            args.append("--no-hunt-retry")
-        elif self.hunt_retry_minutes != DEFAULT_HUNT_RETRY_MINUTES:
-            args.extend(("--hunt-retry-minutes", str(self.hunt_retry_minutes)))
+        args = ["--result-timeout", str(self.result_timeout)]
+        if self.levy is not None:
+            args.extend(("--levy", "--recall-limit", str(self.levy.recall_limit)))
+            if not self.levy.priority:
+                args.append("--no-joint")
+            if not self.levy.solo:
+                args.append("--joint-only")
+            if not self.levy.auto_refill:
+                args.append("--no-auto-refill")
+        else:
+            args.extend((f"--captain={self.captain}", "--level", str(self.level), "--batch-size", str(self.batch_size)))
+            if self.hunt_retry_minutes is None:
+                args.append("--no-hunt-retry")
+            elif self.hunt_retry_minutes != DEFAULT_HUNT_RETRY_MINUTES:
+                args.extend(("--hunt-retry-minutes", str(self.hunt_retry_minutes)))
         if self.hours is not None:
             args.extend(("--hours", str(self.hours)))
         if self.total_rallies is not None:
@@ -312,15 +338,17 @@ class CycleDesktop(Desktop):
             self._restore_foreground()
 
     def frame(self) -> Frame:
+        self._observed_input = None
         for _ in range(3):
             self.check()
             stamp = self._input_stamp()
             image = capture_window(self.window)
             self._guard_window()
             if self._foreground():
+                frame = self._checked_frame(image)
                 self._observed_input = stamp if stamp == self._input_stamp() else None
-                return Frame(image, self.profile.templates_dir, self.reader)
-            self._observed_input = None  # Never return a desktop image captured across a focus change.
+                return frame
+            # Never return a desktop image captured across a focus change.
         raise CycleError("focus_recovery_failed", "Foreground changed during three captures.")
 
     def _before_press(self, point: Point) -> Point:
@@ -430,14 +458,23 @@ def _live(options: CycleOptions, profile_name: str, emit: Event, owner_pid: int 
             # Only close the positively identified panel before a new run.
             loop.step("启动前关闭已识别的个人资料页", Frame.profile_close, timeout=25)
         loop.wait("已登录的星图（游戏文字须为繁体中文或 English）", Frame.map_search, 25)
+        if options.levy is not None:
+            from .levy_cycle import LevyRunner
+
+            return LevyRunner(loop, options, emit, lambda: desktop.finish_requested).run()
         return CycleRunner(LiveCycleGame(loop, emit), options, emit=emit,
                            finish_requested=lambda: desktop.finish_requested).run()
 
 
 def add_parser(subparsers) -> None:
     parser = subparsers.add_parser("tribute-cycle", help="Run repeated AP refill and Tribute Vessel batches.")
-    parser.add_argument("--captain", required=True, help="Exact in-game nickname without the alliance tag.")
-    parser.add_argument("--level", type=int, default=3)
+    parser.add_argument("--captain", default="", help="Exact nickname without the alliance tag (required for Tribute).")
+    parser.add_argument("--levy", action="store_true", help="First flagship: level 30 levy ships and priority joint rallies.")
+    parser.add_argument("--no-joint", action="store_true", help="Levy: solo attacks only.")
+    parser.add_argument("--joint-only", action="store_true", help="Levy: wait for joint rallies; no solo attacks.")
+    parser.add_argument("--no-auto-refill", action="store_true", help="Levy: stop rather than use an AP potion.")
+    parser.add_argument("--recall-limit", type=int, default=0, help="Levy: missing-target station recalls per run (0–2).")
+    parser.add_argument("--level", type=int, help="Tribute level (default: 3); levy ships must be level 30.")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH)
     stop_mode = parser.add_mutually_exclusive_group()
     stop_mode.add_argument("--hours", type=float, help="Finish after this many hours.")
@@ -459,10 +496,17 @@ def add_parser(subparsers) -> None:
 
 
 def command(args: argparse.Namespace) -> int:
+    if not args.levy and (args.no_joint or args.joint_only or args.no_auto_refill or args.recall_limit):
+        args.tribute_cycle_parser.error("Event options require --levy.")
+    if args.levy and args.level not in (None, 30):
+        args.tribute_cycle_parser.error("The levy event only supports level 30.")
     try:
-        cfg = CycleOptions(args.captain, args.level, args.batch_size, args.hours, args.result_timeout,
+        levy = (LevyOptions(not args.joint_only, not args.no_joint, not args.no_auto_refill, args.recall_limit)
+                if args.levy else None)
+        level = args.level if args.level is not None else (30 if levy else 3)
+        cfg = CycleOptions(args.captain, level, args.batch_size, args.hours, args.result_timeout,
                            args.launch_path, args.repair_after_rally, args.total_rallies, args.strict_count,
-                           hunt_retry_minutes=args.hunt_retry_minutes)
+                           hunt_retry_minutes=args.hunt_retry_minutes, levy=levy)
     except CycleError as exc:
         args.tribute_cycle_parser.error(exc.code)
     if not args.execute:
@@ -470,6 +514,10 @@ def command(args: argparse.Namespace) -> int:
                 "level": cfg.level, "batch_size": cfg.batch_size, "hours": cfg.hours,
                 "repair_after_rally": cfg.repair_after_rally, "hunt_retry_minutes": cfg.hunt_retry_minutes,
                 "final_ap_below": None if cfg.strict_count else CAPACITY}
+        if levy is not None:
+            plan.pop("batch_size")
+            plan.pop("hunt_retry_minutes")
+            plan.update(activity="levy", level=30, flagship=1, **vars(levy))
         if cfg.total_rallies is not None:
             plan.update(total_rallies=cfg.total_rallies, strict_count=cfg.strict_count)
         print(json.dumps(plan, ensure_ascii=False))
@@ -486,8 +534,11 @@ def command(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             emit("stopped", code="interrupted", detail="Ctrl+C")
             return 2
+        except (CycleError, GameDisconnected) as exc:
+            emit("stopped", code=exc.code, detail=str(exc))
+            return 2
         except Exception as exc:
-            emit("stopped", code=exc.code if isinstance(exc, CycleError) else "runtime_stop", detail=str(exc))
+            emit("stopped", code="runtime_stop", detail=str(exc))
             return 2
         if summary.ap >= summary.capacity:
             emit("stopped", code="count_limit_full_ap", **vars(summary))

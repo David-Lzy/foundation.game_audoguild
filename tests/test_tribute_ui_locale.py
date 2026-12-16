@@ -109,3 +109,32 @@ def test_hunt_retry_check_interval_preview_and_worker_arguments(root):
     app.running = False
     app._run_controls()
     assert not app.hunt_check.instate(["disabled"]) and app.hunt_spin.instate(["disabled"])
+
+
+def test_levy_ui_preserves_tribute_and_only_passes_active_options(root):
+    app = ui.TributeUI(root, captain="Test captain", english=True)
+    saved = app._settings()
+    app.activity.set("levy")
+    assert app.recall_spin.instate(["disabled"])
+    assert app._settings().levy == ui.LevyOptions()
+    app.levy_recall.set(True)
+    app.recall_limit.set("2")
+    app.levy_refill.set(False)
+    app.validate()
+    assert "recall limit: 2" in app.status_text["text"] and not app.recall_spin.instate(["disabled"])
+    for index, title in enumerate(("征缴活动", "徵繳活動", "Levy event")):
+        app.lang_box.current(index)
+        app._language()
+        assert root.title() == title
+        assert app._settings().levy == ui.LevyOptions(auto_refill=False, recall_limit=2)
+        text = app._event_text(dict(event="finished", solo=13, joint=4, ap=120, capacity=300,
+                                    refills=1, recalls=0, repairs=2))
+        assert "13" in text and "120/300" in text
+    app.levy_solo.set(False)
+    assert app.recall_check.instate(["disabled"]) and app._settings().levy.recall_limit == 0
+    assert "--joint-only" in app._settings().arguments()
+    app.levy_priority.set(False)
+    app.validate()
+    assert "at least one" in app.status_text["text"]
+    app.activity.set("tribute")
+    assert app._settings() == saved

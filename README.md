@@ -1,8 +1,10 @@
-# 贡品船循环 / Tribute Vessel Runner
+# 贡品船循环与征缴活动 / Tribute Vessel Runner & Levy Event
 
-A Windows tool for the **Traditional Chinese and English** clients of Foundation: Galactic Frontier. This standalone repository includes the Tribute Vessel workflow and its runtime dependencies, not the other FoundationAssistant workflows.
+A Windows tool for Foundation: Galactic Frontier. Tribute Vessel supports the **Traditional Chinese and English** game clients. The optional **Levy event** uses the Traditional Chinese game client and the first flagship shown in the [workflow guide](docs/tribute-loop.md).
 
 脚本把游戏客户区调整为 1920×1080，按需使用已有药水，核对贡品船等级并发起集结，按新扳手或新战报确认结算，最后按设置维修。支持定时、总次数上限和持续运行，不会购买道具。
+
+在「任务」中可切换到**征缴活动**：首舰独立出击，优先加入带星的联合征缴舰队，空闲时单打 30 级征缴舰。活动仅支持繁体中文游戏。找不到目标时回驻地召回首舰默认关闭。用 `FoundationTributeRunner.exe --levy` 可直接打开活动设置，不会自动出击。
 
 ## 下载 / Download
 
@@ -23,7 +25,7 @@ python -m venv .venv-tribute
 ```
 
 1. Open the game and return to the star map. Use either Traditional Chinese or English in the game's **Text Language** settings.
-2. Fill in the in-game nickname without its alliance tag. Pick a vessel level that is searchable in the current star system, then set the batch size and stop mode.
+2. Choose a task. For Tribute, fill in the nickname without its alliance tag, local vessel level and batch size. For Levy (Traditional Chinese game), select solo attacks, priority joint rallies, or both. Choose a stop mode.
 3. Use **Preview settings** to review the numbers and **Start** to run. The launcher offers Simplified Chinese, Traditional Chinese, and English and defaults to the matching Windows display language, or English for other languages. This does not change the game language.
 
 要手动操作游戏，请先用 **F9** 正常收尾或 **F8** 急停。运行中游戏失去焦点时，脚本会在键鼠空闲后尝试拉回前台。正式运行会消耗已有体力、药水和维修模组。请先查看游戏条款。

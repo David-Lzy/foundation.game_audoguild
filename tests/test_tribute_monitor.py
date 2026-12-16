@@ -53,6 +53,15 @@ def test_observer_detects_exit_without_terminal_record(tmp_path):
     assert record["pending"] == 1 and not record["worker_alive"]
 
 
+def test_verified_no_charge_return_is_neither_a_success_nor_pending(tmp_path):
+    log = tmp_path / "events.jsonl"
+    write_events(log, {"event": "round_submitted"}, {"event": "round_no_charge"},
+                 {"event": "round_submitted"}, {"event": "round_confirmed"}, {"event": "finished"})
+    code, record = observe(log, os.getpid())
+    assert code == 0 and record["pending"] == 0 and record["uncharged"] == 1
+    assert record["confirmed"] == 1
+
+
 def test_observer_reports_silence_without_stopping_worker(tmp_path):
     log = tmp_path / "events.jsonl"
     write_events(log, {"event": "round_submitted"})

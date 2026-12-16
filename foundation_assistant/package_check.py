@@ -51,6 +51,13 @@ def _check() -> dict:
         ui.hunt_check.invoke()
         if ui._settings().hunt_retry_minutes is not None or not ui.hunt_spin.instate(["disabled"]):
             raise RuntimeError("The Hunt retry checkbox did not turn off retrying.")
+        ui.activity.set("levy")
+        ui.mode.set("count")
+        ui.total_rallies.set("1")
+        ui.strict_count.set(True)
+        event = ui._settings()
+        if not event.levy or not event.levy.priority or event.levy.recall_limit or event.level != 30:
+            raise RuntimeError("Levy settings did not reach the worker.")
     finally:
         root.destroy()
 
@@ -59,6 +66,11 @@ def _check() -> dict:
                 "target_rally.png", "target_rally_en.png", "setup_rally.png", "refill_use.png"}
     if not required.issubset({path.name for path in templates}):
         raise RuntimeError("Game recognition templates are missing.")
+    from foundation_assistant.levy_cycle import LevyRunner
+
+    event_templates = {path.stem for path in templates if path.parent.name == "levy"}
+    if not {"gold", "vessel", "joint", "preparing", "fighting", "spark", "join_confirm", "recall_confirm"} <= event_templates:
+        raise RuntimeError(f"Missing templates for {LevyRunner.__name__}.")
     for path in templates:
         with Image.open(path) as template:
             template.verify()
@@ -85,9 +97,12 @@ def _check() -> dict:
     worker.check_returncode()
     if not getattr(sys, "frozen", False) and json.loads(worker.stdout)["mode"] != "plan":
         raise RuntimeError("Worker did not return a dry-run plan.")
+    levy_worker = subprocess.run(application_command(["tribute-cycle", *event.arguments()]),
+                                 cwd=PROJECT_DIR, env=env, timeout=30, capture_output=True, check=True)
 
     return {"languages": choices, "default_language": default_language, "templates": len(templates),
-            "hunt_retry_default_minutes": default_hunt_retry,
+            "hunt_retry_default_minutes": default_hunt_retry, "levy_templates": len(event_templates),
+            "levy_plan_exit": levy_worker.returncode,
             "ocr": recognized, "worker_plan_exit": worker.returncode, "artifacts_dir": str(ARTIFACTS_DIR)}
 
 

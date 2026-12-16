@@ -66,6 +66,7 @@ def traditional_text(source: str) -> str:
         pass
     # Prefer common Traditional UI terms over literal character conversions.
     for literal, ui_term in (("游戲", "遊戲"), ("運行", "執行"), ("設置", "設定"),
-                             ("窗口", "視窗"), ("日志", "日誌"), ("鼠標", "滑鼠")):
+                             ("窗口", "視窗"), ("日志", "日誌"), ("鼠標", "滑鼠"),
+                             ("征繳", "徵繳"), ("空閑", "空閒")):
         source = source.replace(literal, ui_term)
     return source

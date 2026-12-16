@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "foundation-tribute-runner"
-version = "0.2.3"
-description = "Windows Tribute Vessel runner for Foundation: Galactic Frontier"
+version = "0.3.4"
+description = "Windows Tribute Vessel and Levy event runner for Foundation: Galactic Frontier"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }

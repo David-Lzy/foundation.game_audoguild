@@ -23,6 +23,14 @@ Box = tuple[int, int, int, int]
 EN_TRIBUTE_LABELS = {"tributevessel", "trbutevessel", "tributevesel"}  # Narrow OCR variants of the tab text.
 EN_VICTORY_TITLES = {"ralliedbattlevictory", "rallyvictory"}
 EN_LEVEL = r"(?:level|lvl?)[.:]?([1-9][0-9]?)"
+DISCONNECT_TITLES = {
+    "斷開連接", "断开连接", "連線中斷", "连接中断",
+    "disconnected", "connectionlost", "connectioninterrupted", "youhavebeendisconnected",
+}
+RECONNECT_LABELS = {
+    "重新登入", "重新登錄", "重新登录", "重新連接", "重新连接", "重新連線",
+    "relogin", "loginagain", "logbackin", "reconnect", "retry",
+}
 
 
 @dataclass(frozen=True)
@@ -224,6 +232,23 @@ class Frame:
         return [match.center for text, match in labels if text == "rally"
                 and any(-9 <= cx - match.center[0] <= 54 and 14 <= cy - match.center[1] <= 43 for cx, cy in costs)
                 and self._colored_button(match.center, gold=gold)]
+
+    def disconnected(self) -> bool:
+        """Recognize the blocking disconnect dialog, never a point to click."""
+        if self.reader is None:
+            return False
+        # The 1080p dialog has a pale button centered below its heading. Cheap
+        # side samples keep OCR off the normal star-map observation path.
+        for box in ((840, 717, 858, 739), (1062, 717, 1080, 739)):
+            patch = self.crop(box)
+            pale = (patch.min(axis=2) >= 215) & (np.ptp(patch, axis=2) <= 36)
+            if np.mean(pale) < 0.85:
+                return False
+        title = compact(self.line((640, 350, 1280, 450))).strip(".!。！")
+        if title not in DISCONNECT_TITLES:
+            return False
+        button = compact(self.line((828, 696, 1092, 751))).replace("-", "")
+        return button in RECONNECT_LABELS
 
     def map_search(self) -> Point | None:
         match = self.match("map_search", (1810, 640, 1920, 826), 0.84)

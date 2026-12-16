@@ -18,7 +18,7 @@ from foundation_assistant.launcher_locale import (
 from foundation_assistant.paths import PROJECT_DIR, RUNS_DIR
 from foundation_assistant.tribute_cycle import (
     DEFAULT_BATCH, DEFAULT_HUNT_RETRY_MINUTES, DEFAULT_TIMEOUT, MAX_BATCH, MAX_HUNT_RETRY_MINUTES,
-    MAX_TOTAL_RALLIES, MIN_RESULT_TIMEOUT, CycleError, CycleOptions,
+    MAX_TOTAL_RALLIES, MIN_RESULT_TIMEOUT, CycleError, CycleOptions, LevyOptions,
 )
 from foundation_assistant.win.admin import application_command, is_user_admin, run_as_admin_and_wait
 from foundation_assistant.win.window import ensure_dpi_awareness
@@ -29,6 +29,61 @@ TEXT = {
     "tagline": ("1080p 星图 · 补体力 · 集结 · 核对战报", "1080p star map · refill AP · rally · verify the report"),
     "language": ("启动器语言", "Launcher language"),
     "settings": ("运行参数", "Run settings"),
+    "activity": ("任务", "Activity"),
+    "tribute": ("贡品船", "Tribute Vessel"),
+    "levy": ("征缴活动", "Levy event"),
+    "levy_title": ("征缴活动", "Levy event"),
+    "levy_tagline": ("1080p · 第一艘旗舰 · 独立操作", "1080p · first flagship · independent mode"),
+    "levy_tasks": ("出击目标", "Targets"),
+    "levy_solo_check": ("单打 30 级征缴舰（10 体力）", "Solo Lv. 30 levy ship (10 AP)"),
+    "levy_priority": ("带星时优先加入联合征缴舰队（30 体力）", "Prioritize starred joint levy rallies (30 AP)"),
+    "levy_refill": ("体力不够出击时，用第一行推荐数量补满", "Use recommended potions when AP is insufficient"),
+    "levy_recall": ("找不到目标时，回驻地召回首舰", "Recall ship 1 if no target"),
+    "levy_limit": ("每次运行上限", "Limit / run"),
+    "levy_total": ("总出击次数", "Total sorties"),
+    "levy_timeout": ("出击超时（秒）", "Sortie timeout (s)"),
+    "levy_repair": ("出击后快捷维修（使用已有维修模组）", "Quick repair after each sortie (owned modules)"),
+    "levy_flow": ("仅支持繁体中文游戏。首舰空闲时优先检查带星旗。出发、恢复空闲并核对体力后计 1 次。",
+                  "Traditional Chinese game only. Both jobs count after ship 1 deploys, returns idle and AP is verified."),
+    "levy_warning": ("收尾时若体力仍满，可能补打单舰。召回消耗传送次数，不会传送所有舰船或购买道具。",
+                     "Cleanup may add solo attacks if AP is full. Recall uses a teleport. No purchases or fleet-wide recalls."),
+    "levy_duration_count": ("{target} 次后收尾", "finish after {target} sorties"),
+    "levy_duration_strict": ("最多 {target} 次（不补打）", "up to {target} sorties, no extras"),
+    "levy_plan": ("首舰 · {tasks} · {duration}。补体力：{refill}；召回上限：{limit}。未操作游戏。",
+                  "Ship 1 · {tasks} · {duration}. Refill: {refill}; recall limit: {limit}. Preview only."),
+    "levy_both": ("优先联合集结，空闲打 30 级", "Joint first, then solo Lv. 30"),
+    "levy_only_joint": ("只加联合集结", "Joint only"),
+    "levy_only_solo": ("只打 30 级", "Solo Lv. 30 only"),
+    "levy_on": ("开", "on"),
+    "levy_off": ("关", "off"),
+    "levy_no_task": ("请至少选择一个出击目标。", "Select at least one target."),
+    "levy_bad_limit": ("召回仅适用于单打，每次运行上限为 1 或 2。", "Recall requires solo mode and a limit of 1 or 2."),
+    "levy_started": ("征缴活动：检查首舰和体力。", "Levy event: checking the first ship and AP."),
+    "levy_single": ("已切换独立操作。", "Switched to independent mode."),
+    "levy_busy": ("首舰忙碌，等待空闲，不打断它。", "First ship busy; waiting without interrupting."),
+    "levy_star": ("发现带星旗帜，检查联合征缴舰队。", "Starred flag detected. Checking joint levy rallies."),
+    "levy_preempt": ("暂停单打，优先检查新集结。", "Solo attack deferred for a new rally."),
+    "levy_no_joint": ("暂无可加入的联合征缴舰队。", "No eligible joint levy rally."),
+    "levy_battle_join": ("已点「战斗中」联合征缴舰队的加入，等待核对首舰。", "Clicked Join for an ongoing joint levy battle. Checking ship 1."),
+    "levy_join_unavailable": ("点击加入后未进入选船页，未点集结确认。", "No ship selection after Join. Rally not confirmed."),
+    "levy_too_late": ("已退出集结选择，未提交（航程过长或到点）。", "Left setup without joining: too far or run ending."),
+    "levy_departed": ("已看到首舰出发，等待空闲。", "First ship deployed; waiting for idle."),
+    "levy_check_charge": ("首舰已返回，体力未减少（{ap}），稍候复核。", "Ship 1 returned without an AP drop ({ap}). Rechecking."),
+    "round_no_charge": ("已复核首舰空闲且体力未扣（{ap}），本次不计数，重新搜寻。", "Confirmed idle with no AP spent ({ap}). Not counted; searching again."),
+    "levy_submit_solo": ("已点 30 级征缴舰攻击，等待首舰出发。", "Solo Lv. 30 attack clicked. Waiting for departure."),
+    "levy_submit_joint": ("已点联合集结，等待首舰出发。", "Joint rally clicked. Waiting for departure."),
+    "levy_confirmed": ("已核对出击：单打 {solo} 次，联合集结 {joint} 次。", "Verified: {solo} solo, {joint} joint."),
+    "levy_search_retry": ("未点击攻击，{delay} 秒后重新搜寻（连续 {misses} 次），仍检查带星集结。",
+                          "No attack sent. Retrying search in {delay}s ({misses} consecutive misses). Still checking starred rallies."),
+    "levy_missing": ("收尾时未确认可攻击的目标，已停止，体力可能仍满。", "No verified target during cleanup; stopped. AP may still be full."),
+    "levy_returning": ("已识别找不到目标提示，前往驻地。", "Target unavailable. Opening the station."),
+    "levy_recall_sent": ("已点首舰召回，累计 {recalls} 次。", "Single-ship recall sent. Total: {recalls}."),
+    "levy_recall_cancelled": ("已到停止条件，未点击召回。", "Stop requested; recall was not sent."),
+    "levy_not_departed": ("已点击但未确认首舰出发，停止且不重发。", "Departure unverified; stopped without resubmitting."),
+    "levy_unsettled": ("首舰仍未确认空闲，停止且不重发。", "First ship not verified idle; stopped without replay."),
+    "levy_ap_mismatch": ("战后体力变化不符，未计次，不重发。", "Unexpected AP change; not counted or retried."),
+    "levy_finished": ("已结束：单打 {solo} 次，联合 {joint} 次，维修 {repairs} 次，补充 {refills} 次，召回 {recalls} 次。体力 {ap}/{capacity}。",
+                      "Done: {solo} solo, {joint} joint, {repairs} repairs, {refills} refills, {recalls} recalls. AP {ap}/{capacity}."),
     "captain": ("游戏昵称", "Player name"),
     "name_hint": ("填准确昵称，不带公会前缀。", "Enter the exact name without its alliance tag."),
     "level": ("贡品船等级", "Vessel level"),
@@ -84,11 +139,13 @@ TEXT = {
     "invalid_launcher": ("请选择本机存在的游戏启动器 .exe，或留空。", "Choose an existing game launcher .exe, or leave it blank."),
     "unknown_capacity": ("没有读到可确认的 300 体力上限，已停。", "Could not verify a 300 AP cap; stopped."),
     "refill_not_full": ("没核对到补满，已停。", "A full refill could not be verified; stopped."),
-    "not_enough_ap": ("体力不够提交集结，已停。", "Not enough AP to submit a rally; stopped."),
+    "not_enough_ap": ("体力不够出击，已停。", "Not enough AP to deploy; stopped."),
     "no_ap_decrease": ("集结结束后没有读到体力下降，已停。", "AP did not decrease after the rally; stopped."),
     "unverified_completion": ("没有核对到本轮结束，已停。", "This rally's completion was not verified; stopped."),
     "cleanup_limit": ("未能在收尾中把体力降到 300 以下，已停。", "Cleanup could not verify AP below 300; stopped."),
     "launch_failed": ("游戏没有启动到可识别的窗口。", "The game did not open in a recognized window."),
+    "game_disconnected": ("游戏断开连接，已停止。请手动重新登录，先核对是否有未结算的集结。",
+                          "Game disconnected. Reconnect manually and check for a pending rally before restarting."),
     "owner_closed": ("启动界面已关闭，运行停止。", "The launcher was closed; the run stopped."),
     "focus_restoring": ("游戏失去前台，正在等键鼠空闲并尝试拉回。", "Game lost focus; waiting for input to settle and restoring it."),
     "focus_restored": ("游戏已回到前台，将重新截图确认。", "Game back in front; taking a fresh screenshot."),
@@ -127,8 +184,8 @@ TEXT = {
     "repair_skipped": ("未见可用的维修按钮，跳过。", "No available repair button; skipped."),
     "batch_done": ("已完成 {batches} 批。", "Completed {batches} batches."),
     "count_reached": ("已完成设定的 {target} 次集结，不再开启新批次。", "Reached {target} rallies; no more batches will start."),
-    "count_limit_full_ap": ("已完成 {rallies} 次集结并按次数上限停止，体力仍满：{ap}/{capacity}。没有补打。",
-                            "Stopped at the limit of {rallies} rallies. AP is still full: {ap}/{capacity}. No extra rallies."),
+    "count_limit_full_ap": ("已完成 {rallies} 次并按次数上限停止，体力仍满：{ap}/{capacity}。没有补打。",
+                            "Stopped at the limit of {rallies}. AP is still full: {ap}/{capacity}. No extra runs."),
     "finishing": ("进入收尾，不再补体力。", "Finishing without refilling."),
     "cleanup_round": ("收尾集结：当前 {ap}/{capacity}。", "Cleanup rally: currently {ap}/{capacity} AP."),
     "finished": ("正常结束：{rallies} 次集结（收尾 {cleanup} 次）· {repairs} 次维修 · 补体力 {refills} 次 · 最终 {ap}/{capacity}。",
@@ -144,7 +201,10 @@ def tr(lang: str, key: str, **fields: object) -> str:
 
 def params(*, captain: str, level: str, batch: str, mode: str, hours: str, timeout: str, launch: str,
            repair_after_rally: bool = True, total_rallies: str = "", strict_count: bool = False,
-           hunt_retry: bool = True, hunt_interval: str = str(DEFAULT_HUNT_RETRY_MINUTES)) -> CycleOptions:
+           hunt_retry: bool = True, hunt_interval: str = str(DEFAULT_HUNT_RETRY_MINUTES),
+           levy: LevyOptions | None = None) -> CycleOptions:
+    if levy is not None:
+        captain, level, batch, hunt_retry = "", "30", str(DEFAULT_BATCH), False
     numbers: list[int] = []
     for name, value in (("level", level), ("batch", batch), ("timeout", timeout)):
         try:
@@ -166,7 +226,7 @@ def params(*, captain: str, level: str, batch: str, mode: str, hours: str, timeo
     return CycleOptions(captain, numbers[0], numbers[1], duration, numbers[2],
                         Path(launch.strip()) if launch.strip() else None, repair_after_rally,
                         total_rallies=total, strict_count=strict_count and total is not None,
-                        hunt_retry_minutes=retry_minutes)
+                        hunt_retry_minutes=retry_minutes, levy=levy)
 
 
 def _worker(args: list[str], done: SimpleQueue) -> None:
@@ -211,8 +271,17 @@ class TributeUI:
         self.repair_after_rally = tk.BooleanVar(value=True)
         self.hunt_retry = tk.BooleanVar(value=True)
         self.hunt_interval = tk.StringVar(value=str(DEFAULT_HUNT_RETRY_MINUTES))
+        self.activity = tk.StringVar(value="tribute")
+        self.levy_solo = tk.BooleanVar(value=True)
+        self.levy_priority = tk.BooleanVar(value=True)
+        self.levy_refill = tk.BooleanVar(value=True)
+        self.levy_recall = tk.BooleanVar(value=False)
+        self.recall_limit = tk.StringVar(value="1")
         self._build()
         self.hunt_retry.trace_add("write", self._hunt_controls)
+        self.levy_solo.trace_add("write", self._levy_controls)
+        self.levy_recall.trace_add("write", self._levy_controls)
+        self.activity.trace_add("write", self._activity_changed)
         self._translate()
 
     def local(self, widget, key: str):
@@ -221,7 +290,7 @@ class TributeUI:
 
     def _build(self) -> None:
         root = self.root
-        root.geometry("870x928")
+        root.geometry("900x950")
         # Keep the options and the log visible together, including at Windows DPI scaling.
         root.minsize(870, 928)
         root.columnconfigure(0, weight=1)
@@ -245,7 +314,7 @@ class TributeUI:
         style.configure("Focus.TLabel", foreground="#173d65", font=(font, 9, "bold"))
         style.configure("Status.TLabel", foreground="#113f73", font=(font, 10, "bold"))
 
-        hero = tk.Frame(root, background="#142941", padx=24, pady=13)
+        hero = tk.Frame(root, background="#142941", padx=24, pady=9)
         hero.grid(sticky="ew")
         hero.columnconfigure(0, weight=1)
         self.local(tk.Label(hero, background="#142941", foreground="#fff", font=(font, 20, "bold")), "title").grid(row=0, column=0, sticky="w")
@@ -256,7 +325,7 @@ class TributeUI:
         self.lang_box.grid(row=1, column=1, sticky="e", padx=(14, 0))
         self.lang_box.bind("<<ComboboxSelected>>", self._language)
 
-        content = ttk.Frame(root, padding=(20, 13, 20, 11))
+        content = ttk.Frame(root, padding=(20, 8, 20, 9))
         content.grid(row=1, column=0, sticky="nsew")
         content.columnconfigure(0, weight=1)
         content.rowconfigure(4, weight=1)
@@ -269,38 +338,66 @@ class TributeUI:
         def label(row, col, key):
             self.local(ttk.Label(form, anchor="w"), key).grid(row=row, column=col, sticky="w", padx=(0, 10), pady=3)
 
-        label(0, 0, "captain")
+        label(1, 0, "captain")
         self.name_entry = ttk.Entry(form, textvariable=self.captain)
-        self.name_entry.grid(row=0, column=1, columnspan=3, sticky="ew", pady=3)
-        self.local(ttk.Label(form, style="Tip.TLabel"), "name_hint").grid(row=1, column=1, columnspan=3, sticky="w")
-        label(2, 0, "level")
-        ttk.Spinbox(form, from_=1, to=99, textvariable=self.level, width=7).grid(row=2, column=1, sticky="w", pady=3)
-        label(2, 2, "batch")
-        ttk.Spinbox(form, from_=1, to=MAX_BATCH, textvariable=self.batch, width=7).grid(row=2, column=3, sticky="w", pady=3)
-        label(3, 0, "mode")
+        self.name_entry.grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
+        self.local(ttk.Label(form, style="Tip.TLabel"), "name_hint").grid(row=2, column=1, columnspan=3, sticky="w")
+        label(3, 0, "level")
+        ttk.Spinbox(form, from_=1, to=99, textvariable=self.level, width=7).grid(row=3, column=1, sticky="w", pady=3)
+        label(3, 2, "batch")
+        ttk.Spinbox(form, from_=1, to=MAX_BATCH, textvariable=self.batch, width=7).grid(row=3, column=3, sticky="w", pady=3)
+        label(4, 0, "mode")
         modes = ttk.Frame(form)
-        modes.grid(row=3, column=1, columnspan=3, sticky="w")
+        modes.grid(row=4, column=1, columnspan=3, sticky="w")
         for col, key in enumerate(("timed", "count", "continuous")):
             self.local(ttk.Radiobutton(modes, value=key, variable=self.mode, command=self._change_mode), key).grid(row=0, column=col, padx=(0, 16), pady=4)
         self.limit_label = ttk.Label(form, anchor="w")
-        self.limit_label.grid(row=4, column=0, sticky="w", padx=(0, 10), pady=3)
+        self.limit_label.grid(row=5, column=0, sticky="w", padx=(0, 10), pady=3)
         self.limit_entry = ttk.Entry(form, width=10)
-        self.limit_entry.grid(row=4, column=1, sticky="w", pady=3)
-        label(4, 2, "timeout")
-        ttk.Spinbox(form, from_=MIN_RESULT_TIMEOUT, to=1800, increment=15, textvariable=self.timeout, width=7).grid(row=4, column=3, sticky="w", pady=3)
-        label(5, 0, "launcher")
-        ttk.Entry(form, textvariable=self.launch).grid(row=5, column=1, columnspan=2, sticky="ew", padx=(0, 8), pady=3)
-        self.local(ttk.Button(form, command=self._browse), "browse").grid(row=5, column=3, sticky="e")
-        self.local(ttk.Checkbutton(form, variable=self.repair_after_rally), "repair").grid(row=6, column=1, columnspan=3, sticky="w", pady=(4, 1))
+        self.limit_entry.grid(row=5, column=1, sticky="w", pady=3)
+        label(5, 2, "timeout")
+        ttk.Spinbox(form, from_=MIN_RESULT_TIMEOUT, to=1800, increment=15, textvariable=self.timeout, width=7).grid(row=5, column=3, sticky="w", pady=3)
+        label(6, 0, "launcher")
+        ttk.Entry(form, textvariable=self.launch).grid(row=6, column=1, columnspan=2, sticky="ew", padx=(0, 8), pady=3)
+        self.local(ttk.Button(form, command=self._browse), "browse").grid(row=6, column=3, sticky="e")
+        self.local(ttk.Checkbutton(form, variable=self.repair_after_rally), "repair").grid(row=7, column=1, columnspan=3, sticky="w", pady=(4, 1))
         hunt = ttk.Frame(form)
-        hunt.grid(row=7, column=1, columnspan=3, sticky="w", pady=(3, 1))
+        hunt.grid(row=8, column=1, columnspan=3, sticky="w", pady=(3, 1))
         self.hunt_check = self.local(ttk.Checkbutton(hunt, variable=self.hunt_retry), "hunt_retry")
         self.hunt_check.grid(row=0, column=0, sticky="w")
         self.local(ttk.Label(hunt), "hunt_interval").grid(row=0, column=1, padx=(14, 6))
         self.hunt_spin = ttk.Spinbox(hunt, from_=1, to=MAX_HUNT_RETRY_MINUTES, textvariable=self.hunt_interval, width=4)
         self.hunt_spin.grid(row=0, column=2, sticky="w")
         self.count_check = self.local(ttk.Checkbutton(form, variable=self.strict_count), "strict_count")
-        self.count_check.grid(row=8, column=1, columnspan=3, sticky="w", pady=(3, 1))
+        self.count_check.grid(row=9, column=1, columnspan=3, sticky="w", pady=(3, 1))
+
+        # Reuse the same form area for the activity-specific controls. The
+        # hidden task retains its settings but never contributes worker flags.
+        self.tribute_fields = [widget for widget in form.grid_slaves()
+                               if int(widget.grid_info()["row"]) in (1, 2, 3, 8)]
+        label(0, 0, "activity")
+        tasks = ttk.Frame(form)
+        tasks.grid(row=0, column=1, columnspan=3, sticky="w", pady=(0, 3))
+        for col, name in enumerate(("tribute", "levy")):
+            self.local(ttk.Radiobutton(tasks, value=name, variable=self.activity), name).grid(
+                row=0, column=col, padx=(0, 18))
+        self.levy_fields = []
+        for row, (key, var) in enumerate((("levy_priority", self.levy_priority),
+                                           ("levy_solo_check", self.levy_solo),
+                                           ("levy_refill", self.levy_refill)), 1):
+            widget = self.local(ttk.Checkbutton(form, variable=var), key)
+            widget.grid(row=row, column=1, columnspan=3, sticky="w", pady=3)
+            self.levy_fields.append(widget)
+        targets = self.local(ttk.Label(form), "levy_tasks")
+        targets.grid(row=1, column=0, sticky="w")
+        recall = ttk.Frame(form)
+        recall.grid(row=8, column=1, columnspan=3, sticky="w", pady=(3, 1))
+        self.levy_fields.extend((targets, recall))
+        self.recall_check = self.local(ttk.Checkbutton(recall, variable=self.levy_recall), "levy_recall")
+        self.recall_check.grid(row=0, column=0, sticky="w")
+        self.local(ttk.Label(recall), "levy_limit").grid(row=0, column=1, padx=(12, 5))
+        self.recall_spin = ttk.Spinbox(recall, from_=1, to=2, width=3, textvariable=self.recall_limit)
+        self.recall_spin.grid(row=0, column=2)
 
         for row, key in enumerate(("flow", "controls", "warning"), start=1):
             style_name = "Focus.TLabel" if key == "controls" else "Tip.TLabel"
@@ -344,16 +441,34 @@ class TributeUI:
             self._translate()
 
     def _translate(self) -> None:
-        self.root.title(tr(self.lang, "title"))
+        levy = self.activity.get() == "levy"
+        self.root.title(tr(self.lang, "levy_title" if levy else "title"))
+        for widget in self.tribute_fields if levy else self.levy_fields:
+            widget.grid_remove()
+        for widget in self.levy_fields if levy else self.tribute_fields:
+            widget.grid()
         for widget, key in self.bindings:
+            if levy and key in {"title", "tagline", "flow", "warning", "timeout", "repair"}:
+                key = "levy_" + key
             widget.configure(text=tr(self.lang, key))
         self._change_mode()
+        self._levy_controls()
         self._render_status()
         self._render_log()
 
+    def _activity_changed(self, *_args) -> None:
+        self.status = ("idle", {})
+        self._translate()
+
+    def _levy_controls(self, *_args) -> None:
+        disabled = self.running or not self.levy_solo.get()
+        self.recall_check.state(["disabled" if disabled else "!disabled"])
+        self.recall_spin.state(["disabled" if disabled or not self.levy_recall.get() else "!disabled"])
+
     def _change_mode(self) -> None:
         mode = self.mode.get()
-        self.limit_label.configure(text=tr(self.lang, {"count": "total_rallies", "timed": "hours"}.get(mode, "no_limit")))
+        count_key = "levy_total" if self.activity.get() == "levy" else "total_rallies"
+        self.limit_label.configure(text=tr(self.lang, {"count": count_key, "timed": "hours"}.get(mode, "no_limit")))
         self.limit_entry.configure(textvariable=self.total_rallies if mode == "count" else self.hours,
                                    state="normal" if not self.running and mode in {"timed", "count"} else "disabled")
         if mode == "continuous":
@@ -382,6 +497,7 @@ class TributeUI:
         self.run_button.state(state)
         self._change_mode()
         self._hunt_controls()
+        self._levy_controls()
 
     def _browse(self) -> None:
         path = filedialog.askopenfilename(parent=self.root, title=tr(self.lang, "launcher"), filetypes=[(tr(self.lang, "exe"), "*.exe")])
@@ -389,11 +505,19 @@ class TributeUI:
             self.launch.set(path)
 
     def _settings(self) -> CycleOptions:
+        levy = None
+        if self.activity.get() == "levy":
+            limit = 0
+            if self.levy_solo.get() and self.levy_recall.get():
+                if self.recall_limit.get().strip() not in {"1", "2"}:
+                    raise CycleError("levy_bad_limit")
+                limit = int(self.recall_limit.get())
+            levy = LevyOptions(self.levy_solo.get(), self.levy_priority.get(), self.levy_refill.get(), limit)
         return params(captain=self.captain.get(), level=self.level.get(), batch=self.batch.get(), mode=self.mode.get(),
                       hours=self.hours.get(), timeout=self.timeout.get(), launch=self.launch.get(),
                       repair_after_rally=self.repair_after_rally.get(), total_rallies=self.total_rallies.get(),
                       strict_count=self.strict_count.get(), hunt_retry=self.hunt_retry.get(),
-                      hunt_interval=self.hunt_interval.get())
+                      hunt_interval=self.hunt_interval.get(), levy=levy)
 
     def _status(self, key: str, **fields: object) -> None:
         self.status = (key, fields)
@@ -402,15 +526,24 @@ class TributeUI:
     def _render_status(self) -> None:
         key, stored = self.status
         fields = dict(stored)
-        if key == "plan_result":
+        if key in {"plan_result", "levy_plan"}:
             hours = fields.pop("hours")
             total, strict = fields.pop("total_rallies"), fields.pop("strict_count")
             if total is not None:
-                fields["duration"] = tr(self.lang, "duration_strict" if strict else "duration_count", target=total)
+                duration_key = "duration_strict" if strict else "duration_count"
+                if key == "levy_plan":
+                    duration_key = "levy_" + duration_key
+                fields["duration"] = tr(self.lang, duration_key, target=total)
             else:
                 fields["duration"] = tr(self.lang, "continuous") if hours is None else tr(self.lang, "duration_hours", hours=f"{hours:g}")
-            retry = fields.pop("hunt_retry_minutes")
-            fields["hunt_plan"] = tr(self.lang, "plan_hunt_off" if retry is None else "plan_hunt_on", minutes=retry)
+            if key == "levy_plan":
+                cfg = fields.pop("levy")
+                tasks = "levy_both" if cfg.solo and cfg.priority else "levy_only_solo" if cfg.solo else "levy_only_joint"
+                fields.update(tasks=tr(self.lang, tasks), limit=cfg.recall_limit,
+                              refill=tr(self.lang, "levy_on" if cfg.auto_refill else "levy_off"))
+            else:
+                retry = fields.pop("hunt_retry_minutes")
+                fields["hunt_plan"] = tr(self.lang, "plan_hunt_off" if retry is None else "plan_hunt_on", minutes=retry)
         if key == "running_event":
             fields["message"] = self._event_text(fields.pop("row")) or tr(self.lang, "preparing")
         self.status_text.configure(text=tr(self.lang, key, **fields))
@@ -421,9 +554,9 @@ class TributeUI:
         except CycleError as exc:
             self._status(exc.code)
         else:
-            self._status("plan_result", level=cfg.level, batch=cfg.batch_size, hours=cfg.hours,
-                         total_rallies=cfg.total_rallies, strict_count=cfg.strict_count,
-                         hunt_retry_minutes=cfg.hunt_retry_minutes)
+            self._status("levy_plan" if cfg.levy else "plan_result", level=cfg.level, batch=cfg.batch_size,
+                         hours=cfg.hours, total_rallies=cfg.total_rallies, strict_count=cfg.strict_count,
+                         hunt_retry_minutes=cfg.hunt_retry_minutes, levy=cfg.levy)
 
     def run(self) -> None:
         if self.running:
@@ -433,7 +566,7 @@ class TributeUI:
         except CycleError as exc:
             self._status(exc.code)
             return
-        path = RUNS_DIR / f"tribute-cycle-{uuid4().hex[:12]}" / "events.jsonl"
+        path = RUNS_DIR / f"{'levy' if cfg.levy else 'tribute'}-cycle-{uuid4().hex[:12]}" / "events.jsonl"
         try:
             path.parent.mkdir(parents=True, exist_ok=False)
         except OSError as exc:
@@ -478,8 +611,14 @@ class TributeUI:
         key = row.get("code", "runtime_stop") if kind == "stopped" else kind
         if kind == "round_confirmed" and row.get("completion") in ("repair_icon", "victory_mail"):
             key = row["completion"]
+        if kind == "round_submitted" and row.get("activity") in ("solo", "joint"):
+            key = "levy_submit_" + row["activity"]
+        if kind == "round_confirmed" and "solo" in row:
+            key = "levy_confirmed"
         if kind == "finished":
             row = {"repairs": 0, "cleanup": 0} | row
+            if "solo" in row:
+                key = "levy_finished"
         if isinstance(key, str) and key in TEXT:
             try:
                 return tr(self.lang, key, **row)
@@ -526,7 +665,7 @@ class TributeUI:
         self._run_controls()
         final = next((r for r in reversed(self.events) if r.get("event") in {"finished", "stopped"}), None)
         if rc == 0 and final and final["event"] == "finished":
-            self._status("finished", **({"repairs": 0, "cleanup": 0} | final))
+            self._status("levy_finished" if "solo" in final else "finished", **({"repairs": 0, "cleanup": 0} | final))
         elif final and final["event"] == "stopped" and final.get("code") in TEXT:
             self._status(final["code"], **final)
         else:
@@ -554,12 +693,16 @@ class TributeUI:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Traditional Chinese, Simplified Chinese, or English Tribute Vessel settings window.")
     parser.add_argument("--captain", default="", help="Optional initial player name.")
+    parser.add_argument("--levy", action="store_true", help="Open the Levy event settings.")
     parser.add_argument("--english", action="store_true", help="Open in English instead of following the Windows display language.")
     args = parser.parse_args(argv)
     ensure_dpi_awareness()
     root = tk.Tk()
     ui = TributeUI(root, captain=args.captain, english=args.english)
-    ui.name_entry.focus_set()
+    if args.levy:
+        ui.activity.set("levy")
+    else:
+        ui.name_entry.focus_set()
     root.mainloop()
     return 0
 
