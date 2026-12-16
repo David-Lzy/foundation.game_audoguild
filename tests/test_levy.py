@@ -16,7 +16,7 @@ from foundation_assistant.games import get_profile
 from foundation_assistant.levy_cycle import LevyRunner
 from foundation_assistant.levy_vision import Joint, LevyView, seconds
 from foundation_assistant.tribute_cycle import CycleError, CycleOptions, LevyOptions
-from foundation_assistant.tribute_loop import GameDisconnected, ObservationTimeout, TributeLoop
+from foundation_assistant.tribute_loop import GameDisconnected, ObservationTimeout, RetryBeforeInput, TributeLoop
 from foundation_assistant.tribute_loop_vision import Frame
 
 
@@ -223,14 +223,18 @@ class Replay:
     """Click by click replay, using the actual TributeLoop two-frame input guard."""
     def __init__(self, initial, *steps, points=(98, 88, 88), **options):
         self.current, self.steps, self.now = initial, deque(steps), 0.0
-        self.events, self.clicks = [], []
+        self.events, self.clicks, self.records = [], [], []
         self.finish = False
         self.loop = TributeLoop(self, clock=lambda: self.now)
         readings = iter(points)
         self.loop.read_action_points = lambda: (next(readings), 300)
         cfg = CycleOptions("", **({"total_rallies": 1, "strict_count": True, "levy": LevyOptions(),
                                   "repair_after_rally": False} | options))
-        self.runner = LevyRunner(self.loop, cfg, lambda key, **entry: self.events.append(key), lambda: self.finish)
+        self.runner = LevyRunner(self.loop, cfg, self.emit, lambda: self.finish)
+
+    def emit(self, key, **entry):
+        self.events.append(key)
+        self.records.append({"event": key, **entry})
 
     def frame(self):
         if isinstance(self.current, Exception):
@@ -443,12 +447,139 @@ def test_unverified_order_or_disconnect_does_not_resubmit():
         with pytest.raises(error):
             game.runner.run()
         assert game.events.count("round_submitted") == 1 and "round_confirmed" not in game.events
+
+
+def test_unstable_ap_never_dispatches_another_order():
     game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
-                  ((1124, 713), Scene().star_map(busy=True)), returned(), points=(98, 95))
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  points=(98, 95, 70, 42, 78, 49, 71, 30, 55), result_timeout=60)
     with pytest.raises(CycleError) as error:
         game.runner.run()
     assert error.value.code == "levy_ap_mismatch"
-    assert "round_confirmed" not in game.events
+    assert game.events.count("round_submitted") == 1 and "round_confirmed" not in game.events
+    assert "round_ap_resynced" not in game.events
+
+
+def test_waiting_for_busy_flagship_refreshes_ap_before_the_next_joint():
+    game = Replay(Scene().star_map(busy=True), ("idle", Scene().star_map(star=True)),
+                  ((1876, 591), Scene().war()), ((1219, 333), Scene().dispatch()),
+                  ((755, 861), Scene().star_map(busy=True)), returned(),
+                  points=(193, 163, 134, 134))
+    result = game.runner.run()
+    submission, = [r for r in game.records if r["event"] == "round_submitted"]
+    assert submission["ap_before"] == 163 and result.joint == 1
+    assert game.events.index("levy_busy") < game.events.index("levy_refresh_ap") < game.events.index("levy_star")
+    assert result.resynced == 0 and not game.steps
+
+
+@pytest.mark.parametrize("reads", [(134, 134), (134, 135), (134, 110, 110)])
+def test_unexpected_joint_debit_rechecks_repairs_and_searches_afresh(reads):
+    idle = Scene().star_map().add("map_quick_repair", 120, 300, "tribute_loop")
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                  ((1219, 333), Scene().dispatch()), ((755, 861), Scene().star_map(busy=True)),
+                  ("idle", idle), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  points=(193, *reads, reads[-1] - 10, reads[-1] - 10), strict_count=False, repair_after_rally=True)
+    game.loop.repair_fleet = lambda: True
+    result = game.runner.run()
+    assert (result.solo, result.joint, result.resynced, result.repairs) == (1, 0, 1, 1)
+    assert game.clicks.count((755, 861)) == 1 and not game.steps
+    assert game.events.count("round_ap_resynced") == 1 and "round_no_charge" not in game.events
+    assert game.events.count("levy_check_charge") == len(reads) - 1
+    assert [r["ap_before"] for r in game.records if r["event"] == "round_submitted"] == [193, reads[-1]]
+    assert game.events.index("round_ap_resynced") < game.events.index("repair_done") < game.events.index("round_confirmed")
+
+
+def test_bad_first_ap_sample_then_valid_debit_counts_once():
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), points=(98, 56, 88, 88))
+    result = game.runner.run()
+    assert result.solo == 1 and result.resynced == 0
+    assert game.events.count("levy_check_charge") == game.events.count("round_submitted") == 1
+
+
+@pytest.mark.parametrize("limit", ["strict", "time", "finish"])
+def test_ap_resync_respects_limits_without_refill_or_unearned_credit(limit):
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  points=(98, 4, 4, 4), strict_count=limit == "strict",
+                  total_rallies=1 if limit == "strict" else None, hours=4/3600 if limit == "time" else None)
+    if limit == "finish":
+        def finish_on_check(key, **data):
+            game.emit(key, **data)
+            if key == "levy_check_charge":
+                game.finish = True
+        game.runner.emit = finish_on_check
+    result = game.runner.run()
+    assert result.reason == {"strict": "count_limit", "time": "time_limit", "finish": "requested"}[limit]
+    assert result.rallies == result.refills == 0 and result.resynced == 1
+    assert len(game.clicks) == 2
+
+
+def test_disconnect_during_charge_recheck_is_not_swallowed(monkeypatch):
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), points=(98, 41))
+    def disconnect():
+        raise GameDisconnected("offline")
+    monkeypatch.setattr(game.runner, "_idle_after_return", disconnect)
+    with pytest.raises(GameDisconnected):
+        game.runner.run()
+    assert game.events.count("round_submitted") == 1 and "round_ap_resynced" not in game.events
+
+
+def reject_three_presses(monkeypatch, game, blocked):
+    click = game.click
+    attempts = []
+
+    def interrupted(point):
+        if point == blocked and len(attempts) < 3:
+            attempts.append(point)
+            raise RetryBeforeInput("no mouse-down")
+        click(point)
+
+    monkeypatch.setattr(game, "click", interrupted)
+    return attempts
+
+
+def test_three_rejected_flag_presses_return_to_map_then_join_once(monkeypatch):
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                  ((1219, 333), Scene().dispatch()), ((755, 861), Scene().star_map(busy=True)),
+                  returned(), points=(193, 163, 163))
+    attempts = reject_three_presses(monkeypatch, game, (1876, 591))
+    assert game.runner.run().joint == 1
+    assert attempts == [(1876, 591)] * 3 and game.events.count("levy_input_retry") == 1
+    assert game.clicks.count((1876, 591)) == game.events.count("round_submitted") == 1
+
+
+@pytest.mark.parametrize("stage", ["join", "confirm", "attack"])
+def test_rejected_input_drops_the_old_target_and_only_sends_one_new_order(monkeypatch, stage):
+    if stage == "attack":
+        blocked = (1124, 713)
+        navigation = [((1879, 673), Scene().star_map().target())]
+    else:
+        navigation = [((1876, 591), Scene().war())]
+        if stage == "join":
+            blocked = (1219, 333)
+            navigation.append(((607, 36), Scene().star_map()))
+        else:
+            blocked = (755, 861)
+            navigation.extend([((1219, 333), Scene().dispatch()), ((460, 470), Scene().star_map())])
+    game = Replay(Scene().star_map(star=stage != "attack"), *navigation,
+                  ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned())
+    attempts = reject_three_presses(monkeypatch, game, blocked)
+    assert game.runner.run().solo == 1 and len(attempts) == 3 and not game.steps
+    assert game.events.count("round_submitted") == 1 and (755, 861) not in game.clicks
+
+
+def test_mid_gesture_stop_is_not_retried_as_a_pre_press_rejection(monkeypatch):
+    game = Replay(Scene().star_map(star=True))
+    def mid_press(_):
+        raise CycleError("input_interrupted")
+    monkeypatch.setattr(game, "click", mid_press)
+    with pytest.raises(CycleError, match="input_interrupted"):
+        game.runner.run()
+    assert game.events.count("levy_star") == 1 and "levy_input_retry" not in game.events
 
 
 def test_verified_empty_return_triggers_new_search_without_counting_or_replaying():

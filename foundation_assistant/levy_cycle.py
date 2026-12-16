@@ -7,7 +7,7 @@ from typing import Callable
 
 from .levy_vision import JOINT_AP, SOLO_AP, LevyView
 from .tribute_cycle import CAPACITY, CycleError, CycleOptions, CycleSummary, Event
-from .tribute_loop import ObservationTimeout, TributeLoop
+from .tribute_loop import InputNotSent, ObservationTimeout, TributeLoop
 from .tribute_loop_vision import Frame, Point
 
 
@@ -16,6 +16,7 @@ class LevySummary(CycleSummary):
     solo: int = 0
     joint: int = 0
     recalls: int = 0
+    resynced: int = 0
 
 
 class _PriorityChanged(Exception):
@@ -35,11 +36,18 @@ class LevyRunner:
         self.unreachable: list[float] = []
         self.star_absent: float | None = None
         self.ap = self.solo = self.joint = self.repairs = self.refills = self.recalls = self.cleanup = 0
+        self.resynced = 0
         self.after_recall = False
         self.finishing = ""
 
+    def _at_limit(self) -> bool:
+        # A possibly charged return is not a success, but must not cause
+        # extra spending when the user explicitly chose a hard upper bound.
+        used = self.solo + self.joint + (self.resynced if self.options.strict_count else 0)
+        return self.options.total_rallies is not None and used >= self.options.total_rallies
+
     def _reason(self) -> str:
-        if self.options.total_rallies is not None and self.solo + self.joint >= self.options.total_rallies:
+        if self._at_limit():
             return "count_limit"
         if self.finish_requested():
             return "requested"
@@ -85,6 +93,10 @@ class LevyRunner:
 
             if not self.loop.wait("首舰空闲（不打断现有任务）", idle, self.options.result_timeout):
                 return
+            # The previous job may have settled while we were waiting. Its
+            # charge must never be attributed to the next order.
+            self.emit("levy_refresh_ap")
+            self.ap = self._points()
         if not LevyView(self.io.frame()).ready():
             self.loop.step("选择空闲首舰", lambda f: s.center if (
                 (s := LevyView(f).first()) and s.idle and not s.selected) else None)
@@ -132,8 +144,16 @@ class LevyRunner:
         """True means reevaluate the map, False permits the lower-priority job."""
         self.emit("levy_star")
         try:
-            self.loop.step("带星集结旗", lambda f: v.star() if (v := LevyView(f)).ready() else None,
-                           timeout=1.5, stabilize=True)
+            if not self.loop.step("带星集结旗", lambda f: v.star() if (v := LevyView(f)).ready() else None,
+                                  before_click=lambda: not self._reason(), timeout=1.5, stabilize=True):
+                return True
+        except InputNotSent:
+            # No click reached the game. Re-enter the scheduler to acquire
+            # fresh map, fleet and flag evidence instead of reusing a point.
+            if not self._reason():
+                self.emit("levy_input_retry")
+                self.io.pause(2)
+            return True
         except ObservationTimeout:
             if not LevyView(self.io.frame()).ready():
                 raise
@@ -179,7 +199,7 @@ class LevyRunner:
 
         try:
             self.loop.step("同一行的联合征缴舰队和加入", same_joint, timeout=1.5, stabilize=True)
-        except ObservationTimeout:
+        except (ObservationTimeout, InputNotSent):
             self._back()
             self.retry_star = self.clock() + 3
             return True
@@ -211,8 +231,13 @@ class LevyRunner:
         def timely() -> bool:
             return not self._reason() and (latest_departure is None or self.clock() + 1 < latest_departure)
 
-        if not self.loop.step("首舰黄色集结 30 体力", lambda f: LevyView(f).join_confirm(),
-                              before_click=timely, timeout=4):
+        try:
+            sent = self.loop.step("首舰黄色集结 30 体力", lambda f: LevyView(f).join_confirm(),
+                                  before_click=timely, timeout=4)
+        except InputNotSent:
+            self.retry_star = self.clock() + 3
+            sent = False
+        if not sent:
             self._close_setup()
             return True
         self._settle("joint")
@@ -297,7 +322,7 @@ class LevyRunner:
         except _PriorityChanged:
             self.emit("levy_preempt")
             return
-        except ObservationTimeout:
+        except (ObservationTimeout, InputNotSent):
             self._retry_search(phase)
             return
         if result == "refill":
@@ -327,6 +352,38 @@ class LevyRunner:
             else:
                 self.emit("repair_skipped", repairs=self.repairs)
 
+    def _check_charge(self, cost: int) -> tuple[int, str]:
+        """Only after observed departure and return. Never send an order here."""
+        before_time = self.ap_checked
+        deadline = self.clock() + self.options.result_timeout
+        previous = None
+        delay = 3
+        while True:
+            previous_time = self.ap_checked
+            after = self._points()
+            if previous is not None and not self._idle_after_return():
+                break
+            recovered = math.ceil((self.ap_checked - before_time) / 180)
+            if max(1, cost - recovered) <= self.ap - after <= cost:
+                return after, "round_confirmed"  # Also covers a delayed debit.
+            if previous is not None:
+                # Account AP is shared across ships. Require consecutive
+                # consistent samples, allowing only passive regeneration.
+                regen = math.ceil((self.ap_checked - previous_time) / 180)
+                if previous <= after <= previous + regen:
+                    if self.ap <= previous and after <= self.ap + recovered:
+                        return after, "round_no_charge"
+                    return after, "round_ap_resynced"
+                if self.finishing or self._reason() or self.clock() + delay >= deadline:
+                    break
+            self.emit("levy_check_charge", ap_before=self.ap, ap=after, cost=cost, delay=delay)
+            self.io.pause(delay)
+            if not self._idle_after_return():
+                break
+            previous = after
+            delay = min(12, delay * 2)
+        raise CycleError("levy_ap_mismatch", f"AP: {self.ap} → {after} (cost {cost})")
+
     def _settle(self, kind: str) -> None:
         start = self.clock()
         self.emit("round_submitted", activity=kind, flagship=1, ap_before=self.ap)
@@ -354,34 +411,20 @@ class LevyRunner:
             self.io.pause(0.4)
         else:
             raise CycleError("levy_unsettled")
-        before_time = self.ap_checked
-        after = self._points()
         cost = JOINT_AP if kind == "joint" else SOLO_AP
-        # A ship can depart and return without a charge (e.g. a vanished
-        # target). Distinguish this from a late debit and a pending order.
-        if self.ap <= after <= self.ap + math.ceil((self.clock() - before_time) / 180):
-            self.emit("levy_check_charge", ap=after)
-            self.io.pause(3)
-            if self._idle_after_return():
-                first_read = after
-                after = self._points()
-                unspent = first_read <= after <= self.ap + math.ceil((self.clock() - before_time) / 180)
-                if unspent and self._idle_after_return():
-                    self.emit("round_no_charge", activity=kind, ap_before=self.ap, ap=after)
-                    self.ap = after
-                    self._repair_returned()
-                    if self.finishing:
-                        raise CycleError("cleanup_limit")
-                    self.retry_solo = self.clock() + 3
-                    if kind == "joint":
-                        self.retry_star = self.clock() + 8
-                    return
-        # Allow passive recovery; reject an unrelated charge, refund or bad OCR.
-        recovered = math.ceil((self.clock() - before_time) / 180)
-        spent = self.ap - after
-        if not max(1, cost - recovered) <= spent <= cost:
-            raise CycleError("levy_ap_mismatch", f"AP: {self.ap} → {after} (cost {cost})")
-        self.ap = after
+        before = self.ap
+        self.ap, outcome = self._check_charge(cost)
+        if outcome != "round_confirmed":
+            if outcome == "round_ap_resynced":
+                self.resynced += 1
+            self.emit(outcome, activity=kind, ap_before=before, ap=self.ap, cost=cost, resynced=self.resynced)
+            self._repair_returned()
+            if self.finishing and self.ap >= CAPACITY:
+                raise CycleError("cleanup_limit")
+            self.retry_solo = self.clock() + 3
+            if kind == "joint":
+                self.retry_star = self.clock() + 8
+            return
         if kind == "joint":
             self.joint += 1
             self.unreachable.clear()
@@ -411,12 +454,13 @@ class LevyRunner:
                 # Bound cleanup attempts even with passive regeneration.
                 allowance = max(0, math.ceil((self.ap - CAPACITY + 1) / (SOLO_AP - 3)))
             if self.finishing:
-                if self.ap < CAPACITY or (self.options.strict_count and
-                                          self.solo + self.joint >= self.options.total_rallies):
+                if self.ap < CAPACITY or (self.options.strict_count and self._at_limit()):
                     break
                 if not self.cfg.solo or self.cleanup >= allowance:
                     raise CycleError("cleanup_limit")
             self._ready()
+            if self.finishing and self.ap < CAPACITY:
+                break
             if not self.finishing and self._reason():
                 continue
             # A joint-only wait can last for hours. Do not compare a new
@@ -433,4 +477,4 @@ class LevyRunner:
         return LevySummary(reason=self.finishing, ap=self.ap, capacity=CAPACITY, rallies=self.solo + self.joint,
                            batches=0, refills=self.refills, cleanup=self.cleanup,
                            elapsed_seconds=round(self.clock() - self.started, 1), repairs=self.repairs,
-                           solo=self.solo, joint=self.joint, recalls=self.recalls)
+                           solo=self.solo, joint=self.joint, recalls=self.recalls, resynced=self.resynced)

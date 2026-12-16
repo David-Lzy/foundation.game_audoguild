@@ -62,6 +62,16 @@ def test_verified_no_charge_return_is_neither_a_success_nor_pending(tmp_path):
     assert record["confirmed"] == 1
 
 
+def test_resynced_ap_is_separate_from_success_empty_return_and_pending(tmp_path):
+    log = tmp_path / "events.jsonl"
+    write_events(log, {"event": "round_submitted"}, {"event": "round_ap_resynced"},
+                 {"event": "round_submitted"}, {"event": "round_confirmed"},
+                 {"event": "round_submitted"}, {"event": "stopped"})
+    code, record = observe(log, os.getpid())
+    assert code == 2 and record["resynced"] == 1 and record["uncharged"] == 0
+    assert record["confirmed"] == 1 and record["pending"] == 1
+
+
 def test_observer_reports_silence_without_stopping_worker(tmp_path):
     log = tmp_path / "events.jsonl"
     write_events(log, {"event": "round_submitted"})

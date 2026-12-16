@@ -43,6 +43,10 @@ class RetryBeforeInput(RuntimeError):
     """The target must be re-read; no mouse-down was sent for this attempt."""
 
 
+class InputNotSent(Stop):
+    """All click attempts were rejected before mouse-down, never mid-gesture."""
+
+
 class ObservationTimeout(Stop):
     """A verified UI control or state did not appear before its deadline."""
 
@@ -230,7 +234,7 @@ class TributeLoop:
                 self.io.click(latest)
             except RetryBeforeInput:
                 if attempt == 2:
-                    raise Stop(f"「{label}」点击前连续受到输入或焦点干扰，未点击。") from None
+                    raise InputNotSent(f"「{label}」点击前连续受到输入或焦点干扰，未点击。") from None
                 self.log(f"「{label}」还未点击，重新截图确认。")
                 self.io.pause(0.55)
             else:

@@ -61,6 +61,8 @@ TEXT = {
     "levy_started": ("征缴活动：检查首舰和体力。", "Levy event: checking the first ship and AP."),
     "levy_single": ("已切换独立操作。", "Switched to independent mode."),
     "levy_busy": ("首舰忙碌，等待空闲，不打断它。", "First ship busy; waiting without interrupting."),
+    "levy_refresh_ap": ("首舰已空闲，重新读取出击前体力。", "Ship 1 is idle. Refreshing AP before dispatch."),
+    "levy_input_retry": ("鼠标或焦点变化，尚未点击。2 秒后重新检查星图和集结旗。", "Input changed before clicking. Rechecking the map and rally flag in 2s."),
     "levy_star": ("发现带星旗帜，检查联合征缴舰队。", "Starred flag detected. Checking joint levy rallies."),
     "levy_preempt": ("暂停单打，优先检查新集结。", "Solo attack deferred for a new rally."),
     "levy_no_joint": ("暂无可加入的联合征缴舰队。", "No eligible joint levy rally."),
@@ -68,8 +70,9 @@ TEXT = {
     "levy_join_unavailable": ("点击加入后未进入选船页，未点集结确认。", "No ship selection after Join. Rally not confirmed."),
     "levy_too_late": ("已退出集结选择，未提交（航程过长或到点）。", "Left setup without joining: too far or run ending."),
     "levy_departed": ("已看到首舰出发，等待空闲。", "First ship deployed; waiting for idle."),
-    "levy_check_charge": ("首舰已返回，体力未减少（{ap}），稍候复核。", "Ship 1 returned without an AP drop ({ap}). Rechecking."),
+    "levy_check_charge": ("首舰已返回，体力 {ap_before} → {ap}，预计消耗 {cost}。{delay} 秒后复核。", "Ship 1 returned. AP {ap_before} → {ap}, expected cost {cost}. Rechecking in {delay}s."),
     "round_no_charge": ("已复核首舰空闲且体力未扣（{ap}），本次不计数，重新搜寻。", "Confirmed idle with no AP spent ({ap}). Not counted; searching again."),
+    "round_ap_resynced": ("首舰空闲，体力已稳定在 {ap}。本轮消耗不符，不计次，按最新体力继续。", "Ship 1 idle. AP stabilized at {ap}. Unexpected cost; continuing without counting this sortie."),
     "levy_submit_solo": ("已点 30 级征缴舰攻击，等待首舰出发。", "Solo Lv. 30 attack clicked. Waiting for departure."),
     "levy_submit_joint": ("已点联合集结，等待首舰出发。", "Joint rally clicked. Waiting for departure."),
     "levy_confirmed": ("已核对出击：单打 {solo} 次，联合集结 {joint} 次。", "Verified: {solo} solo, {joint} joint."),
@@ -81,9 +84,9 @@ TEXT = {
     "levy_recall_cancelled": ("已到停止条件，未点击召回。", "Stop requested; recall was not sent."),
     "levy_not_departed": ("已点击但未确认首舰出发，停止且不重发。", "Departure unverified; stopped without resubmitting."),
     "levy_unsettled": ("首舰仍未确认空闲，停止且不重发。", "First ship not verified idle; stopped without replay."),
-    "levy_ap_mismatch": ("战后体力变化不符，未计次，不重发。", "Unexpected AP change; not counted or retried."),
-    "levy_finished": ("已结束：单打 {solo} 次，联合 {joint} 次，维修 {repairs} 次，补充 {refills} 次，召回 {recalls} 次。体力 {ap}/{capacity}。",
-                      "Done: {solo} solo, {joint} joint, {repairs} repairs, {refills} refills, {recalls} recalls. AP {ap}/{capacity}."),
+    "levy_ap_mismatch": ("复核后仍无法确认首舰空闲或体力稳定，未计次，不重发。", "Could not verify an idle ship and stable AP. Not counted or resubmitted."),
+    "levy_finished": ("已结束：单打 {solo} 次，联合 {joint} 次，体力异常跳过 {resynced} 次，维修 {repairs} 次，补充 {refills} 次，召回 {recalls} 次。体力 {ap}/{capacity}。",
+                      "Done: {solo} solo, {joint} joint, {resynced} AP discrepancies skipped, {repairs} repairs, {refills} refills, {recalls} recalls. AP {ap}/{capacity}."),
     "captain": ("游戏昵称", "Player name"),
     "name_hint": ("填准确昵称，不带公会前缀。", "Enter the exact name without its alliance tag."),
     "level": ("贡品船等级", "Vessel level"),
@@ -616,7 +619,7 @@ class TributeUI:
         if kind == "round_confirmed" and "solo" in row:
             key = "levy_confirmed"
         if kind == "finished":
-            row = {"repairs": 0, "cleanup": 0} | row
+            row = {"repairs": 0, "cleanup": 0, "resynced": 0} | row
             if "solo" in row:
                 key = "levy_finished"
         if isinstance(key, str) and key in TEXT:
@@ -665,7 +668,7 @@ class TributeUI:
         self._run_controls()
         final = next((r for r in reversed(self.events) if r.get("event") in {"finished", "stopped"}), None)
         if rc == 0 and final and final["event"] == "finished":
-            self._status("levy_finished" if "solo" in final else "finished", **({"repairs": 0, "cleanup": 0} | final))
+            self._status("levy_finished" if "solo" in final else "finished", **({"repairs": 0, "cleanup": 0, "resynced": 0} | final))
         elif final and final["event"] == "stopped" and final.get("code") in TEXT:
             self._status(final["code"], **final)
         else:

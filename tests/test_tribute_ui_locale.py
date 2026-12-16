@@ -130,6 +130,11 @@ def test_levy_ui_preserves_tribute_and_only_passes_active_options(root):
         text = app._event_text(dict(event="finished", solo=13, joint=4, ap=120, capacity=300,
                                     refills=1, recalls=0, repairs=2))
         assert "13" in text and "120/300" in text
+        check = app._event_text(dict(event="levy_check_charge", ap_before=193, ap=134, cost=30, delay=3))
+        assert "193" in check and "134" in check and "30" in check
+        assert "134" in app._event_text(dict(event="round_ap_resynced", ap=134))
+        assert app._event_text(dict(event="levy_input_retry"))
+        assert app._event_text(dict(event="levy_refresh_ap"))
     app.levy_solo.set(False)
     assert app.recall_check.instate(["disabled"]) and app._settings().levy.recall_limit == 0
     assert "--joint-only" in app._settings().arguments()

@@ -108,6 +108,7 @@ $processed = 0
 $submitted = 0
 $confirmed = 0
 $uncharged = 0
+$resynced = 0
 $finishing = $false
 $lastEvent = $null
 $seenExit = $false
@@ -129,6 +130,7 @@ while ($true) {
                     'round_submitted' { $submitted++ }
                     'round_confirmed' { $confirmed++ }
                     'round_no_charge' { $uncharged++ }
+                    'round_ap_resynced' { $resynced++ }
                     'finishing' { $finishing = $true }
                 }
             }
@@ -167,7 +169,8 @@ while ($true) {
     if ($status) {
         Complete-Watch ([ordered]@{ status = $status; worker_pid = $ObservePid; worker_alive = $alive
             worker_exit = $workerExit; event_log = $EventLog; submitted = $submitted; confirmed = $confirmed
-            uncharged = $uncharged; pending = [math]::Max(0, $submitted - $confirmed - $uncharged)
+            uncharged = $uncharged; resynced = $resynced
+            pending = [math]::Max(0, $submitted - $confirmed - $uncharged - $resynced)
             last_event = $lastEvent; log_error = $logError }) $exitCode
     }
     Start-Sleep -Seconds $PollSeconds
