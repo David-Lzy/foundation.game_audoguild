@@ -337,6 +337,8 @@ class LevyRunner:
         self.emit("levy_search_retry", reason=reason, delay=delay, misses=self.search_misses)
 
     def _solo(self) -> None:
+        clear_frames = 0
+
         def guard(f: Frame) -> LevyView:
             v = LevyView(f)
             if self._star_due(v):
@@ -353,6 +355,13 @@ class LevyRunner:
 
         def running() -> bool:
             return bool(self.finishing) or not self._reason()
+
+        def attack_button(f: Frame) -> Point | None:
+            nonlocal clear_frames
+            point = guard(f).attack()
+            view = f.repair_view() if point is not None else None
+            clear_frames = clear_frames + 1 if view is not None and view.button is None else 0
+            return point
 
         # Retry only observation failures before the final click. Refills,
         # recalls and all post-submit checks stay outside this handler.
@@ -371,7 +380,7 @@ class LevyRunner:
                     # Panning can move the card between two valid detections.
                     # Keep sampling until *consecutive* verified positions agree.
                     phase = "unstable"
-                    if not self.loop.step("首舰攻击 30 级征缴舰（10 体力）", lambda f: guard(f).attack(),
+                    if not self.loop.step("首舰攻击 30 级征缴舰（10 体力）", attack_button,
                                           before_click=running, stabilize=True, sample_interval=0.06, timeout=4):
                         return
         except _PriorityChanged:
@@ -385,13 +394,21 @@ class LevyRunner:
         elif result == "missing":
             self._recall()
         else:
-            self._settle("solo")
+            self._settle("solo", wrench_clear=clear_frames >= 2)
 
-    def _idle_after_return(self) -> bool:
+    def _idle_after_return(self, *, require_wrench: bool = False) -> bool:
         # The gold wrench means a repair is available, not that ship 1 is
         # still out. It can also appear after a sortie without an AP charge.
+        def verified(f: Frame) -> bool | None:
+            if not LevyView(f).ready():
+                return None
+            if require_wrench:
+                view = f.repair_view()
+                return bool(view is not None and view.button is not None)
+            return True
+
         try:
-            return self.loop.wait("复核首舰已返回空闲", lambda f: True if LevyView(f).ready() else None, 4)
+            return self.loop.wait("复核首舰已返回空闲", verified, 4)
         except ObservationTimeout:
             return False
 
@@ -403,25 +420,33 @@ class LevyRunner:
                 self.repairs += 1
             self.emit(repair_event(repaired), repairs=self.repairs)
 
-    def _check_charge(self, cost: int) -> tuple[int, str]:
-        """Only after observed departure and return. Never send an order here."""
+    def _check_charge(self, cost: int, *, short_return: bool = False) -> tuple[int, str]:
+        """Verify a return without ever sending a new order."""
         before_time = self.ap_checked
         deadline = self.clock() + self.options.result_timeout
         previous = None
+        previous_matched = False
         delay = 3
         while True:
             previous_time = self.ap_checked
             after = self._points()
-            if previous is not None and not self._idle_after_return():
+            if (short_return or previous is not None) and not self._idle_after_return(require_wrench=short_return):
                 break
             recovered = math.ceil((self.ap_checked - before_time) / 180)
-            if max(1, cost - recovered) <= self.ap - after <= cost:
+            matches = max(1, cost - recovered) <= self.ap - after <= cost
+            if matches and not short_return:
                 return after, "round_confirmed"  # Also covers a delayed debit.
             if previous is not None:
                 # Account AP is shared across ships. Require consecutive
                 # consistent samples, allowing only passive regeneration.
                 regen = math.ceil((self.ap_checked - previous_time) / 180)
                 if previous <= after <= previous + regen:
+                    if short_return:
+                        # An idle badge alone is not evidence of a sortie. The
+                        # fresh wrench must persist through BOTH matching reads.
+                        if previous_matched and matches:
+                            return after, "round_confirmed"
+                        raise CycleError("levy_not_departed", f"AP: {self.ap} → {previous} → {after} (cost {cost})")
                     if self.ap <= previous and after <= self.ap + recovered:
                         return after, "round_no_charge"
                     return after, "round_ap_resynced"
@@ -429,13 +454,13 @@ class LevyRunner:
                     break
             self.emit("levy_check_charge", ap_before=self.ap, ap=after, cost=cost, delay=delay)
             self.io.pause(delay)
-            if not self._idle_after_return():
+            if not self._idle_after_return(require_wrench=short_return):
                 break
-            previous = after
+            previous, previous_matched = after, matches
             delay = min(12, delay * 2)
         raise CycleError("levy_ap_mismatch", f"AP: {self.ap} → {after} (cost {cost})")
 
-    def _settle(self, kind: str) -> None:
+    def _settle(self, kind: str, *, wrench_clear: bool = False) -> None:
         start = self.clock()
         self.emit("round_submitted", activity=kind, flagship=1, ap_before=self.ap)
         departed = False
@@ -450,21 +475,30 @@ class LevyRunner:
                 if not departed:
                     self.emit("levy_departed")
                 departed = True
-            if ship and ship.idle and departed:
+            # A very short solo sortie can return between badge samples.
+            # Never use this fallback for joint rallies or a pre-existing wrench.
+            fresh = False
+            if not departed and kind == "solo" and wrench_clear and ship and ship.selected and ship.idle:
+                view = v.f.repair_view()
+                fresh = view is not None and view.button is not None
+            elapsed = self.clock() - start
+            if ship and ship.idle and (departed or fresh):
                 if idle_since is None:
                     idle_since = self.clock()
-                elif self.clock() - idle_since >= 1:
+                elif self.clock() - idle_since >= 1 and (departed or elapsed >= 16):
                     break
             else:
                 idle_since = None
-            if not departed and self.clock() - start >= 16:
+            if not departed and elapsed >= 16 and not fresh:
                 raise CycleError("levy_not_departed")
-            self.io.pause(0.4)
+            self.io.pause(0.1 if not departed and elapsed < 3 else 0.4)
         else:
             raise CycleError("levy_unsettled")
         cost = JOINT_AP if kind == "joint" else SOLO_AP
         before = self.ap
-        self.ap, outcome = self._check_charge(cost)
+        if not departed:
+            self.emit("levy_verify_short_return")
+        self.ap, outcome = self._check_charge(cost, short_return=not departed)
         if outcome != "round_confirmed":
             if outcome == "round_ap_resynced":
                 self.resynced += 1

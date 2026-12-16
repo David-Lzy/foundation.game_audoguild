@@ -511,7 +511,7 @@ def test_no_retry_outside_verified_map_or_after_post_submit_timeout(monkeypatch)
     assert "levy_search_retry" not in game.events
     game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
                   ((1124, 713), Scene().star_map(busy=True)), returned())
-    def uncertain(_kind):
+    def uncertain(_kind, **_kwargs):
         raise ObservationTimeout("post-submit")
     monkeypatch.setattr(game.runner, "_settle", uncertain)
     with pytest.raises(ObservationTimeout, match="post-submit"):
@@ -526,6 +526,47 @@ def test_unverified_order_or_disconnect_does_not_resubmit():
         with pytest.raises(error):
             game.runner.run()
         assert game.events.count("round_submitted") == 1 and "round_confirmed" not in game.events
+
+
+@pytest.mark.parametrize("ap,second", [(51, 51), (51, 52), (52, 52)])
+def test_missed_solo_badge_requires_new_wrench_stable_idle_and_two_matching_ap_reads(ap, second):
+    returned_idle = Scene().star_map().add("map_quick_repair", 122, 304, "tribute_loop")
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), returned_idle), ((145, 327), Scene().star_map()),
+                  ((1879, 673), Scene().star_map().target()), ((1124, 713), Scene().star_map(busy=True)),
+                  returned(), points=(61, ap, second, second - 10, second - 10),
+                  total_rallies=2, repair_after_rally=True)
+    result = game.runner.run()
+    assert (result.solo, result.repairs) == (2, 1) and not game.steps
+    assert game.events.count("levy_verify_short_return") == game.events.count("levy_departed") == 1
+    assert game.events.count("round_submitted") == game.events.count("round_confirmed") == 2
+    assert game.events.index("levy_check_charge") < game.events.index("round_confirmed")
+    assert game.now >= 19 and game.clicks.count((1124, 713)) == 2
+
+
+@pytest.mark.parametrize("case", ["preexisting", "uncharged", "excess", "joint", "lost_wrench", "unselected"])
+def test_no_short_return_credit_without_all_evidence(case):
+    idle = Scene().star_map(selected=case != "unselected").add("map_quick_repair", 122, 304, "tribute_loop")
+    target = Scene().star_map().target()
+    if case == "preexisting":
+        target.add("map_quick_repair", 122, 304, "tribute_loop")
+    if case == "joint":
+        game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                      ((1219, 333), Scene().dispatch()), ((755, 861), idle), points=(61,))
+    else:
+        ap = {"uncharged": 61, "excess": 31}.get(case, 51)
+        game = Replay(Scene().star_map(), ((1879, 673), target), ((1124, 713), idle), points=(61, ap, ap))
+    if case == "lost_wrench":
+        def lose_wrench(key, **data):
+            game.emit(key, **data)
+            if key == "levy_check_charge":
+                game.current = Scene().star_map()
+        game.runner.emit = lose_wrench
+    with pytest.raises(CycleError) as error:
+        game.runner.run()
+    assert error.value.code in {"levy_not_departed", "levy_ap_mismatch"}
+    assert game.events.count("round_submitted") == 1 and "round_confirmed" not in game.events
+    assert "repair_done" not in game.events and not game.steps
 
 
 def test_unstable_ap_never_dispatches_another_order():
@@ -613,7 +654,7 @@ def test_ap_resync_respects_limits_without_refill_or_unearned_credit(limit):
 def test_disconnect_during_charge_recheck_is_not_swallowed(monkeypatch):
     game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
                   ((1124, 713), Scene().star_map(busy=True)), returned(), points=(98, 41))
-    def disconnect():
+    def disconnect(**kwargs):
         raise GameDisconnected("offline")
     monkeypatch.setattr(game.runner, "_idle_after_return", disconnect)
     with pytest.raises(GameDisconnected):
@@ -699,7 +740,7 @@ def test_late_debit_counted_once_without_retry():
 def test_unchanged_ap_but_uncertain_ship_does_not_trigger_another_sortie(monkeypatch):
     game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
                   ((1124, 713), Scene().star_map(busy=True)), returned(), points=(98, 98))
-    monkeypatch.setattr(game.runner, "_idle_after_return", lambda: False)
+    monkeypatch.setattr(game.runner, "_idle_after_return", lambda **kwargs: False)
     with pytest.raises(CycleError) as exc:
         game.runner.run()
     assert exc.value.code == "levy_ap_mismatch" and "round_no_charge" not in game.events
