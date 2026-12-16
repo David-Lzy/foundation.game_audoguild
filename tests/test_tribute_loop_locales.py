@@ -61,9 +61,53 @@ def test_disconnect_check_skips_ocr_on_normal_frames():
     assert not frame.disconnected()
 
 
+def custom_portrait_map(picture="#4f714b", *, fill=27, dx=0, dy=0, extra_icons=()):
+    # A different account's HUD. No portrait template or account screenshot.
+    x, y = 7 + dx, 14 + dy
+    blocks = [
+        ((x, y, x + 66, y + 66), "#5da593"),
+        ((x + 3, y + 3, x + 63, y + 54), picture),
+        ((x + 3, y + 55, x + 63, y + 63), "#010102"),
+    ]
+    if fill:
+        blocks.append(((x + 5, y + 57, x + 4 + fill, y + 60), "#7affa7"))
+    return PanelReplay(get_profile().templates_dir, blocks=blocks,
+                       templates=[("tribute_loop/map_search", (1864, 722)), *extra_icons])
+
+
+@pytest.mark.parametrize(("picture", "fill"), [("#4f714b", 27), ("#ed952b", 0), ("#eeeeee", 57)])
+def test_profile_and_repair_ignore_picture_and_meter_fill(picture, fill):
+    view = custom_portrait_map(picture, fill=fill, dx=3, dy=-2)
+    assert view.match("map_avatar", (0, 0, 112, 106), 0.88) is None
+    assert view.map_avatar() == (43, 45)
+    assert view.repair_view() is not None
+
+
+@pytest.mark.parametrize("missing", ["rim", "rails", "position", "search", "dim", "search_panel"])
+def test_profile_requires_unobscured_map_and_complete_frame(missing):
+    icons = [("tribute_loop/search_header", (908, 348))] if missing == "search_panel" else []
+    view = custom_portrait_map(extra_icons=icons)
+    if missing == "rim":
+        view.bgr[14:81, 7:10] = 0
+    elif missing == "rails":
+        view.bgr[69:78, 10:71] = 150
+    elif missing == "position":
+        view = custom_portrait_map(dx=25)
+    elif missing == "search":
+        view.bgr[700:780, 1850:1910] = 0
+    elif missing == "dim":
+        view.bgr[700:780, 1850:1910] //= 2
+        assert view.map_search() is not None
+    else:
+        assert view.search_header() is not None
+    assert view.map_avatar() is None
+    assert view.repair_view() is None
+
+
 class EnglishRunReplay:
-    def __init__(self, completion="repair_icon"):
+    def __init__(self, completion="repair_icon", *, custom=False):
         self.assets = get_profile().templates_dir
+        self.custom = custom
         self.completion = completion
         self.state = "map"
         self.ap = 273
@@ -95,11 +139,13 @@ class EnglishRunReplay:
 
     def frame(self):
         if self.state == "map":
-            icons = [("tribute_loop/map_avatar", (13, 18)), ("tribute_loop/map_search", (1865, 723)),
-                     ("tribute_loop/map_mail", (1858, 877))]
+            icons = [("tribute_loop/map_mail", (1858, 877))]
             if (self.completion == "repair_icon" and self.submitted is not None and
                     self.now - self.submitted >= 1.5 and not self.repaired):
                 icons.append(("tribute_loop/map_quick_repair", (122, 304)))
+            if self.custom:
+                return custom_portrait_map(extra_icons=icons)
+            icons.extend([("tribute_loop/map_avatar", (13, 18)), ("tribute_loop/map_search", (1865, 723))])
             return PanelReplay(self.assets, templates=icons)
         if self.state == "profile":
             return PanelReplay(self.assets, [(f"{self.ap}/300", (728, 27, 791, 46))], templates=[
@@ -179,8 +225,9 @@ class EnglishRunReplay:
 
 
 @pytest.mark.parametrize("completion", ["repair_icon", "victory_mail"])
-def test_english_client_one_count_workflow_replay(completion):
-    game = EnglishRunReplay(completion)
+@pytest.mark.parametrize("custom", [False, True])
+def test_english_client_one_count_workflow_replay(completion, custom):
+    game = EnglishRunReplay(completion, custom=custom)
     log = []
     clock = lambda: game.now
     emit = lambda event, **fields: log.append((event, fields))

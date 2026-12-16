@@ -477,7 +477,7 @@ class TributeLoop:
 
     def open_profile(self) -> None:
         if self.io.frame().profile() is None:
-            self.step("地图左上角头像", lambda frame: frame.map_avatar() if frame.map_search() else None)
+            self.step("地图左上角头像", Frame.map_avatar)
 
     def identify_captain(self) -> str:
         self.open_profile()

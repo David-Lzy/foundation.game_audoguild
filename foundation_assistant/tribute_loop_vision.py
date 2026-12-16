@@ -259,15 +259,36 @@ class Frame:
         return match.center if match else None
 
     def map_avatar(self) -> Point | None:
-        match = self.match("map_avatar", (0, 0, 112, 106), 0.88)
+        """Locate the profile control on a bright star map, not the player's picture."""
+        search = self.map_search()
+        if search is None or self._glyph_light(search) < 135 or self.search_header() is not None:
+            return None
+
+        box = (0, 0, 112, 106)
+        hud = self.crop(box)
+        # At 1080p the 67 px teal rim and the two dark rails of the bottom
+        # meter stay put regardless of portrait or meter fill.
+        rim = cv2.inRange(hud, (122, 140, 65), (172, 190, 118))
+        outlines, _ = cv2.findContours(rim, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for outline in outlines:
+            x, y, w, h = cv2.boundingRect(outline)
+            if not (65 <= w <= 69 and 65 <= h <= 69 and cv2.contourArea(outline) >= 0.90 * w * h):
+                continue
+            center = x + w // 2, y + h // 2
+            if abs(center[0] - 40) > 8 or abs(center[1] - 47) > 8:
+                continue
+            meter = hud[y + h - 12:y + h - 3, x + 6:x + w - 6]
+            dark_rows = (meter.max(axis=2) < 45).mean(axis=1) >= 0.90
+            if dark_rows[:3].any() and dark_rows[-3:].any():
+                return center
+
+        # Preserve the original high-confidence match for older frame styles.
+        match = self.match("map_avatar", box, 0.88)
         return match.center if match else None
 
     def repair_view(self) -> RepairView | None:
-        search = self.map_search()
-        if search is None or self.map_avatar() is None or self.search_header() is not None:
+        if self.map_avatar() is None:
             return None
-        if self._glyph_light(search) < 135:
-            return None  # Matching a dimmed map through a modal is not enough.
         region = (109, 260, 218, 442)
         candidates = [self.match(name, region, 0.88) for name in ("map_quick_repair", "map_quick_repair_legacy")]
         best = max((match for match in candidates if match), key=lambda match: match.score, default=None)
