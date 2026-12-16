@@ -263,16 +263,28 @@ class LevyView:
             return hit.center
         return None
 
+    def recall_menu_empty(self) -> bool:
+        # The small badge can rule out opening a disabled menu. It is never
+        # sufficient to authorize a recall; check the larger counter below.
+        icon = self.recall_menu()
+        return bool(icon and compact(self.f.line(offset(icon, (-20, 18, 20, 36)))) == "0/2")
+
     def recall_setup(self) -> bool:
         return bool(self.find("recall_heading", (550, 637, 1200, 728), 0.83)
                     and self.find("recall_number", (660, 708, 1240, 765), 0.84)
                     and self.dispatch_ship(recall=True))
 
-    def recall_confirm(self) -> Point | None:
-        if not self.recall_setup() or not self.selected_dispatch(recall=True):
+    def recall_remaining(self) -> int | None:
+        if not self.recall_setup():
             return None
         remaining = compact(self.f.line((777, 720, 829, 754)))
-        if not re.fullmatch(r"[12]/2", remaining):
+        return int(remaining[0]) if re.fullmatch(r"[012]/2", remaining) else None
+
+    def recall_confirm(self, expected: int | None = None) -> Point | None:
+        remaining = self.recall_remaining()
+        if not remaining or (expected is not None and remaining != expected):
+            return None
+        if not self.selected_dispatch(recall=True):
             return None
         # Only the single-ship gold button above the first slot. Never use the
         # white "Teleport all" button underneath or a currency offer.

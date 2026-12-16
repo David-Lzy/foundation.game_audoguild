@@ -51,6 +51,10 @@ class ObservationTimeout(Stop):
     """A verified UI control or state did not appear before its deadline."""
 
 
+class _RepairChanged(Exception):
+    """The original wrench is no longer safe to click again."""
+
+
 class RallyTargetNotFound(Stop):
     """No red Rally input was sent, and the game is still on the map."""
 
@@ -408,8 +412,8 @@ class TributeLoop:
             self.io.pause(min(0.8, max(0, deadline - self.clock())))
         raise Stop("结算超时：没有本轮新维修提示，也没有可确认的新胜利战报。不会发下一轮。")
 
-    def repair_fleet(self) -> bool:
-        """Verify the gold wrench clears; allow one retry only if nothing changed."""
+    def repair_fleet(self) -> bool | None:
+        """True: cleared. False: absent. None: unconfirmed, but back on the map."""
         deadline = self.clock() + 3
         while True:
             view = self.io.frame().repair_view()
@@ -427,23 +431,49 @@ class TributeLoop:
             point = view.button if view is not None else None
             return point if point is not None and math.dist(point, original) <= 8 else None
 
-        self.step("舰队栏金色快捷维修", same_button, timeout=3)
+        try:
+            self.step("舰队栏金色快捷维修", same_button, timeout=3, stabilize=True, sample_interval=0.1)
+        except (ObservationTimeout, InputNotSent):
+            self.wait("未点击维修，重新核对星图", lambda f: f.repair_view(), 15)
+            return None
         self.log("已发送第 1 次快捷维修点击，等待游戏反馈。")
-        if self._confirm_quick_repair(original):
-            return True
 
         def retry_button(frame: Frame) -> Point | None:
             point = same_button(frame)
             if point is None or frame.quick_repair_toast():
-                raise Stop("重试前画面已变化或出现维修反馈，未再次点击。")
+                raise _RepairChanged
             return point
 
-        self.log("首次点击未确认生效，原扳手仍可点且未见维修反馈；重试一次。")
-        self.step("舰队栏金色快捷维修（重试一次）", retry_button, timeout=3)
-        self.log("已发送第 2 次快捷维修点击，不再重复点击。")
-        if not self._confirm_quick_repair(original):
-            raise Stop("快捷维修已点两次，仍没确认到扳手提示消失；已停止。")
-        return True
+        try:
+            if self._confirm_quick_repair(original):
+                return True
+            self.log("首次点击未确认生效，原扳手仍可点且未见维修反馈；重试一次。")
+            self.step("舰队栏金色快捷维修（重试一次）", retry_button, timeout=3,
+                      stabilize=True, sample_interval=0.1)
+            self.log("已发送第 2 次快捷维修点击，不再重复点击。")
+            if self._confirm_quick_repair(original):
+                return True
+        except (_RepairChanged, InputNotSent, ObservationTimeout):
+            pass
+
+        # Never repeat the battle or send more repair inputs. Let late feedback
+        # settle, and resume only after observing a stable, unobscured map.
+        self.log("维修结果尚未确认，本轮不再点击维修，正在复查星图。")
+        since = None
+        cleared = True
+
+        def stable_map(frame: Frame) -> bool | None:
+            nonlocal since, cleared
+            view = frame.repair_view()
+            if view is None:
+                since, cleared = None, True
+                return None
+            if since is None:
+                since = self.clock()
+            cleared = cleared and view.button is None
+            return cleared if self.clock() - since >= 1 else None
+
+        return True if self.wait("维修后恢复可操作星图", stable_map, 20) else None
 
     def _confirm_quick_repair(self, original: Point) -> bool:
         """True means cleared; False means unchanged and eligible for one more click."""
@@ -475,7 +505,7 @@ class TributeLoop:
             remaining = deadline - self.clock()
             if remaining <= 0:
                 if feedback or changed:
-                    raise Stop("维修后画面有变化或已出现维修反馈，但没确认到扳手提示消失；不会重试。")
+                    raise _RepairChanged
                 return False
             self.io.pause(min(0.35, remaining))
 

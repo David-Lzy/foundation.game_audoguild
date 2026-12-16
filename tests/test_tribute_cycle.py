@@ -140,7 +140,14 @@ def test_repair_can_be_disabled_without_changing_battle_completion():
     assert dict(events)["round_confirmed"]["completion"] == "repair_icon"
 
 
-def test_unverified_repair_stops_before_the_next_rally(monkeypatch):
+def test_unconfirmed_repair_on_recovered_map_continues_without_counting_it():
+    game = Game(311, repair_available=None)
+    summary, events = simulate(game, total=2)
+    assert summary.rallies == 2 and summary.repairs == 0 and summary.ap == 251
+    assert [kind for kind, _ in events].count("repair_unconfirmed") == 2
+
+
+def test_unknown_screen_during_repair_stops_before_the_next_rally(monkeypatch):
     game = Game(311)
     def repair():
         game.actions.append("repair")

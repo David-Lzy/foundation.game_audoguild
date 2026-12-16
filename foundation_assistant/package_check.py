@@ -56,8 +56,12 @@ def _check() -> dict:
         ui.total_rallies.set("1")
         ui.strict_count.set(True)
         event = ui._settings()
-        if not event.levy or not event.levy.priority or event.levy.recall_limit or event.level != 30:
+        if not event.levy or not event.levy.priority or event.levy.auto_recall or event.level != 30:
             raise RuntimeError("Levy settings did not reach the worker.")
+        ui.recall_check.invoke()
+        event = ui._settings()
+        if "--auto-recall" not in event.arguments():
+            raise RuntimeError("Auto recall did not reach the levy worker.")
     finally:
         root.destroy()
 

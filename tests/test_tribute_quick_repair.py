@@ -4,7 +4,9 @@ from PIL import Image, ImageEnhance
 import pytest
 
 from foundation_assistant.games import get_profile
-from foundation_assistant.tribute_loop import DEFAULT_HUNT_RETRY_MINUTES, MAIL_FIRST_POLL, MAIL_POLL_INTERVAL, Stop, TributeLoop
+from foundation_assistant.tribute_loop import (
+    DEFAULT_HUNT_RETRY_MINUTES, MAIL_FIRST_POLL, MAIL_POLL_INTERVAL, GameDisconnected, ObservationTimeout, Stop, TributeLoop,
+)
 from foundation_assistant.tribute_loop_vision import Frame, RepairView, SIZE
 
 
@@ -138,22 +140,47 @@ def test_unchanged_wrench_retries_once_after_wait_and_can_clear():
     assert io.click_times[1] - io.click_times[0] >= 8
 
 
-def test_unchanged_wrench_after_two_clicks_stops_without_a_third():
+def test_unchanged_wrench_after_two_clicks_returns_unconfirmed_without_a_third():
     io = IO(lambda _: RepairView((145, 327)), after="unchanged")
-    with pytest.raises(Stop, match="已点两次.*扳手提示消失"):
-        io.loop().repair_fleet()
+    assert io.loop().repair_fleet() is None
     assert io.clicked == [(145, 327), (145, 327)]
 
 
 @pytest.mark.parametrize("after", [
-    "modal",
     lambda *_: RepairScreen(RepairView((145, 347))),
     lambda *_: RepairScreen(RepairView((145, 327)), feedback=True),
     lambda _, now: RepairScreen(RepairView(None if now < 0.5 else (145, 327))),
+    lambda _, now: RepairScreen(None if now < 12 else RepairView((145, 327))),
 ])
-def test_modal_moved_wrench_feedback_or_transient_clear_blocks_retry(after):
+def test_changed_screen_feedback_or_transient_clear_skips_repair_on_verified_map(after):
     io = IO(lambda _: RepairView((145, 327)), after=after)
-    with pytest.raises(Stop, match="扳手提示消失"):
+    assert io.loop().repair_fleet() is None
+    assert io.clicked == [(145, 327)]
+
+
+def test_late_map_recovery_with_clear_wrench_needs_no_extra_click():
+    io = IO(lambda _: RepairView((145, 327)), after=lambda _, now: RepairScreen(
+        None if now < 12 else RepairView(None)))
+    assert io.loop().repair_fleet() is True
+    assert io.now >= 13 and io.clicked == [(145, 327)]
+
+
+def test_unverified_map_does_not_resume_after_repair():
+    io = IO(lambda _: RepairView((145, 327)), after="modal")
+    with pytest.raises(ObservationTimeout, match="维修后恢复可操作星图"):
+        io.loop().repair_fleet()
+    assert io.clicked == [(145, 327)]
+
+
+@pytest.mark.parametrize("failure", [GameDisconnected("offline"), Stop("F8")])
+def test_repair_recheck_never_swallows_disconnect_or_emergency_stop(failure):
+    def after(_, now):
+        if now >= 9:
+            raise failure
+        return RepairScreen(RepairView((145, 327)), feedback=True)
+
+    io = IO(lambda _: RepairView((145, 327)), after=after)
+    with pytest.raises(type(failure), match=str(failure)):
         io.loop().repair_fleet()
     assert io.clicked == [(145, 327)]
 
@@ -166,8 +193,7 @@ def test_feedback_on_fresh_retry_frame_prevents_a_second_click():
             io.after = lambda *_: RepairScreen(RepairView((145, 327)), feedback=True)
 
     loop = TributeLoop(io, log=log, clock=lambda: io.now)
-    with pytest.raises(Stop, match="重试前画面已变化或出现维修反馈"):
-        loop.repair_fleet()
+    assert loop.repair_fleet() is None
     assert io.clicked == [(145, 327)]
 
 
@@ -175,6 +201,12 @@ def test_no_repair_button_on_valid_map_skips_after_a_short_probe():
     io = IO(lambda _: RepairView(None))
     assert not io.loop().repair_fleet()
     assert io.now == pytest.approx(3) and not io.clicked
+
+
+def test_disappeared_wrench_before_any_input_is_not_a_success_or_a_stop():
+    io = IO(lambda now: RepairView((145, 327) if now == 0 else None))
+    assert io.loop().repair_fleet() is None
+    assert not io.clicked
 
 
 def test_map_repair_vision_requires_real_map_controls_and_bright_gold_wrench():

@@ -38,8 +38,8 @@ TEXT = {
     "levy_solo_check": ("单打 30 级征缴舰（10 体力）", "Solo Lv. 30 levy ship (10 AP)"),
     "levy_priority": ("带星时优先加入联合征缴舰队（30 体力）", "Prioritize starred joint levy rallies (30 AP)"),
     "levy_refill": ("体力不够出击时，用第一行推荐数量补满", "Use recommended potions when AP is insufficient"),
-    "levy_recall": ("找不到目标时，回驻地召回首舰", "Recall ship 1 if no target"),
-    "levy_limit": ("每次运行上限", "Limit / run"),
+    "levy_recall": ("找不到目标时召回首舰（每 20 分钟 2 次，用完自动等待）",
+                    "Recall ship 1 if no target (2 per 20 min; wait when empty)"),
     "levy_total": ("总出击次数", "Total sorties"),
     "levy_timeout": ("出击超时（秒）", "Sortie timeout (s)"),
     "levy_repair": ("出击后快捷维修（使用已有维修模组）", "Quick repair after each sortie (owned modules)"),
@@ -49,15 +49,15 @@ TEXT = {
                      "Cleanup may add solo attacks if AP is full. Recall uses a teleport. No purchases or fleet-wide recalls."),
     "levy_duration_count": ("{target} 次后收尾", "finish after {target} sorties"),
     "levy_duration_strict": ("最多 {target} 次（不补打）", "up to {target} sorties, no extras"),
-    "levy_plan": ("首舰 · {tasks} · {duration}。补体力：{refill}；召回上限：{limit}。未操作游戏。",
-                  "Ship 1 · {tasks} · {duration}. Refill: {refill}; recall limit: {limit}. Preview only."),
+    "levy_plan": ("首舰 · {tasks} · {duration}。补体力：{refill}；自动召回：{recall}。未操作游戏。",
+                  "Ship 1 · {tasks} · {duration}. Refill: {refill}; auto recall: {recall}. Preview only."),
     "levy_both": ("优先联合集结，空闲打 30 级", "Joint first, then solo Lv. 30"),
     "levy_only_joint": ("只加联合集结", "Joint only"),
     "levy_only_solo": ("只打 30 级", "Solo Lv. 30 only"),
     "levy_on": ("开", "on"),
     "levy_off": ("关", "off"),
     "levy_no_task": ("请至少选择一个出击目标。", "Select at least one target."),
-    "levy_bad_limit": ("召回仅适用于单打，每次运行上限为 1 或 2。", "Recall requires solo mode and a limit of 1 or 2."),
+    "levy_bad_recall": ("自动召回需要开启单打。", "Auto recall requires solo mode."),
     "levy_started": ("征缴活动：检查首舰和体力。", "Levy event: checking the first ship and AP."),
     "levy_single": ("已切换独立操作。", "Switched to independent mode."),
     "levy_busy": ("首舰忙碌，等待空闲，不打断它。", "First ship busy; waiting without interrupting."),
@@ -81,7 +81,10 @@ TEXT = {
     "levy_missing": ("收尾时未确认可攻击的目标，已停止，体力可能仍满。", "No verified target during cleanup; stopped. AP may still be full."),
     "levy_returning": ("已识别找不到目标提示，前往驻地。", "Target unavailable. Opening the station."),
     "levy_recall_sent": ("已点首舰召回，累计 {recalls} 次。", "Single-ship recall sent. Total: {recalls}."),
-    "levy_recall_cancelled": ("已到停止条件，未点击召回。", "Stop requested; recall was not sent."),
+    "levy_recall_wait": ("召回次数已用完，{delay} 秒后可再检查。期间继续找目标和检查集结。",
+                         "Out of recalls. Recheck in {delay}s; target and rally checks continue."),
+    "levy_recall_unreadable": ("未确认可用的召回次数或按钮，暂不召回。{delay} 秒后可再检查。",
+                               "Recall count or button not verified. Skipped; recheck in {delay}s."),
     "levy_not_departed": ("已点击但未确认首舰出发，停止且不重发。", "Departure unverified; stopped without resubmitting."),
     "levy_unsettled": ("首舰仍未确认空闲，停止且不重发。", "First ship not verified idle; stopped without replay."),
     "levy_ap_mismatch": ("复核后仍无法确认首舰空闲或体力稳定，未计次，不重发。", "Could not verify an idle ship and stable AP. Not counted or resubmitted."),
@@ -185,6 +188,8 @@ TEXT = {
     "victory_mail": ("新胜利战报已确认，累计 {rallies} 次。", "New victory report verified. Total: {rallies}."),
     "repair_done": ("快捷维修提示已清除，累计维修 {repairs} 次。", "Quick-repair prompt cleared. Total repairs: {repairs}."),
     "repair_skipped": ("未见可用的维修按钮，跳过。", "No available repair button; skipped."),
+    "repair_unconfirmed": ("已回到星图，本次维修未确认，不计维修次数，继续任务。",
+                           "Back on the map. Repair unconfirmed; continuing without counting it."),
     "batch_done": ("已完成 {batches} 批。", "Completed {batches} batches."),
     "count_reached": ("已完成设定的 {target} 次集结，不再开启新批次。", "Reached {target} rallies; no more batches will start."),
     "count_limit_full_ap": ("已完成 {rallies} 次并按次数上限停止，体力仍满：{ap}/{capacity}。没有补打。",
@@ -279,11 +284,9 @@ class TributeUI:
         self.levy_priority = tk.BooleanVar(value=True)
         self.levy_refill = tk.BooleanVar(value=True)
         self.levy_recall = tk.BooleanVar(value=False)
-        self.recall_limit = tk.StringVar(value="1")
         self._build()
         self.hunt_retry.trace_add("write", self._hunt_controls)
         self.levy_solo.trace_add("write", self._levy_controls)
-        self.levy_recall.trace_add("write", self._levy_controls)
         self.activity.trace_add("write", self._activity_changed)
         self._translate()
 
@@ -393,14 +396,9 @@ class TributeUI:
             self.levy_fields.append(widget)
         targets = self.local(ttk.Label(form), "levy_tasks")
         targets.grid(row=1, column=0, sticky="w")
-        recall = ttk.Frame(form)
-        recall.grid(row=8, column=1, columnspan=3, sticky="w", pady=(3, 1))
-        self.levy_fields.extend((targets, recall))
-        self.recall_check = self.local(ttk.Checkbutton(recall, variable=self.levy_recall), "levy_recall")
-        self.recall_check.grid(row=0, column=0, sticky="w")
-        self.local(ttk.Label(recall), "levy_limit").grid(row=0, column=1, padx=(12, 5))
-        self.recall_spin = ttk.Spinbox(recall, from_=1, to=2, width=3, textvariable=self.recall_limit)
-        self.recall_spin.grid(row=0, column=2)
+        self.recall_check = self.local(ttk.Checkbutton(form, variable=self.levy_recall), "levy_recall")
+        self.recall_check.grid(row=8, column=1, columnspan=3, sticky="w", pady=(3, 1))
+        self.levy_fields.extend((targets, self.recall_check))
 
         for row, key in enumerate(("flow", "controls", "warning"), start=1):
             style_name = "Focus.TLabel" if key == "controls" else "Tip.TLabel"
@@ -466,7 +464,6 @@ class TributeUI:
     def _levy_controls(self, *_args) -> None:
         disabled = self.running or not self.levy_solo.get()
         self.recall_check.state(["disabled" if disabled else "!disabled"])
-        self.recall_spin.state(["disabled" if disabled or not self.levy_recall.get() else "!disabled"])
 
     def _change_mode(self) -> None:
         mode = self.mode.get()
@@ -510,12 +507,8 @@ class TributeUI:
     def _settings(self) -> CycleOptions:
         levy = None
         if self.activity.get() == "levy":
-            limit = 0
-            if self.levy_solo.get() and self.levy_recall.get():
-                if self.recall_limit.get().strip() not in {"1", "2"}:
-                    raise CycleError("levy_bad_limit")
-                limit = int(self.recall_limit.get())
-            levy = LevyOptions(self.levy_solo.get(), self.levy_priority.get(), self.levy_refill.get(), limit)
+            levy = LevyOptions(self.levy_solo.get(), self.levy_priority.get(), self.levy_refill.get(),
+                               auto_recall=self.levy_solo.get() and self.levy_recall.get())
         return params(captain=self.captain.get(), level=self.level.get(), batch=self.batch.get(), mode=self.mode.get(),
                       hours=self.hours.get(), timeout=self.timeout.get(), launch=self.launch.get(),
                       repair_after_rally=self.repair_after_rally.get(), total_rallies=self.total_rallies.get(),
@@ -542,7 +535,7 @@ class TributeUI:
             if key == "levy_plan":
                 cfg = fields.pop("levy")
                 tasks = "levy_both" if cfg.solo and cfg.priority else "levy_only_solo" if cfg.solo else "levy_only_joint"
-                fields.update(tasks=tr(self.lang, tasks), limit=cfg.recall_limit,
+                fields.update(tasks=tr(self.lang, tasks), recall=tr(self.lang, "levy_on" if cfg.auto_recall else "levy_off"),
                               refill=tr(self.lang, "levy_on" if cfg.auto_refill else "levy_off"))
             else:
                 retry = fields.pop("hunt_retry_minutes")

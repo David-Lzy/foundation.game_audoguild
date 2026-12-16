@@ -13,7 +13,7 @@ import pytest
 
 from foundation_assistant import tribute_cycle
 from foundation_assistant.games import get_profile
-from foundation_assistant.levy_cycle import LevyRunner
+from foundation_assistant.levy_cycle import RECALL_WINDOW, LevyRunner
 from foundation_assistant.levy_vision import Joint, LevyView, seconds
 from foundation_assistant.tribute_cycle import CycleError, CycleOptions, LevyOptions
 from foundation_assistant.tribute_loop import GameDisconnected, ObservationTimeout, RetryBeforeInput, TributeLoop
@@ -167,6 +167,9 @@ def test_confirm_only_selected_first_slot_and_nonempty_teleport_quota():
     assert not LevyView(Scene().dispatch()).recall_confirm()
     for fields in (dict(count="0/2"), dict(count="?/2"), dict(selected=False)):
         assert not LevyView(Scene().dispatch(recall=True, **fields)).recall_confirm()
+    for count, expected in (("0/2", 0), ("1/2", 1), ("2/2", 2), ("?/2", None), ("1/3", None)):
+        assert LevyView(Scene().dispatch(recall=True, count=count)).recall_remaining() == expected
+    assert not LevyView(Scene().dispatch(recall=True)).recall_confirm(expected=2)
     assert LevyView(Scene().dispatch(recall=True)).recall_confirm() == (753, 792)
 
 
@@ -204,17 +207,18 @@ def cli(*flags):
 
 def test_plan_and_cli_options_serialize_without_old_task_or_inputs(monkeypatch, capsys):
     monkeypatch.setattr(tribute_cycle, "_live", lambda *_: pytest.fail("unexpected input"))
-    cfg = CycleOptions("", levy=LevyOptions(priority=False, auto_refill=False, recall_limit=1),
+    cfg = CycleOptions("", levy=LevyOptions(priority=False, auto_refill=False, auto_recall=True),
                        total_rallies=2, strict_count=True)
     assert "--level" not in cfg.arguments() and "--batch-size" not in cfg.arguments()
     assert cli(*cfg.arguments()) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["activity"] == "levy" and plan["level"] == 30 and plan["flagship"] == 1
     assert plan["size"] == [1920, 1080] and plan["total_rallies"] == 2
-    assert plan["recall_limit"] == 1 and not plan["priority"] and not plan["auto_refill"]
+    assert plan["auto_recall"] and not plan["priority"] and not plan["auto_refill"]
+    assert "recall_limit" not in plan and "--recall-limit" not in cfg.arguments()
     for flags in [("--levy", "--no-joint", "--joint-only"), ("--levy", "--recall-limit", "3"),
                   ("--levy", "--level", "3"), ("--no-joint", "--captain", "Name"),
-                  ("--levy", "--joint-only", "--recall-limit", "1"), ()]:
+                  ("--levy", "--joint-only", "--auto-recall"), ("--captain", "Name", "--auto-recall"), ()]:
         with pytest.raises(SystemExit, match="2"):
             cli(*flags)
 
@@ -355,25 +359,100 @@ def test_refill_when_needed_once_uses_correct_threshold_and_stops_on_hard_limit(
     assert not game.clicks
 
 
-@pytest.mark.parametrize("chooser", (False, True))
-def test_missing_target_branches_then_single_recall_and_resume(chooser):
+def recall_path(*, chooser=False, count="1/2", menu_empty=False):
     menu = Scene().add("recall", 880, 564).add("port", 789, 559).add("recall_label", 887, 628)
+    if menu_empty:
+        menu.lines[(889, 602, 929, 620)] = "0/2"
     planet = Scene().add("choose", 560, 230).add("planet", 575, 276)
     station = Scene().add("galaxy_back", 16, 14).add("base", 1852, 856).add("base_label", 1852, 903)
-    game = Replay(Scene().star_map(),
-                  ((1879, 673), Scene().star_map().missing()),
-                  ((1878, 812), station),
-                  ((1873, 877), Scene().star_map().add("arrow", 932, 590)),
-                  ((959, 765), planet if chooser else menu),
-                  *([((630, 289), menu)] if chooser else []),
-                  ((909, 584), Scene().dispatch(recall=True)),
+    path = [((1879, 673), Scene().star_map().missing()), ((1878, 812), station),
+            ((1873, 877), Scene().star_map().add("arrow", 932, 590)),
+            ((959, 765), planet if chooser else menu)]
+    if chooser:
+        path.append(((630, 289), menu))
+    if not menu_empty:
+        path.append(((909, 584), Scene().dispatch(recall=True, count=count)))
+    return path
+
+
+@pytest.mark.parametrize("chooser", (False, True))
+def test_missing_target_branches_then_single_recall_and_resume(chooser):
+    game = Replay(Scene().star_map(), *recall_path(chooser=chooser),
                   ((753, 792), Scene().star_map()),
                   ((1879, 673), Scene().star_map().target()),
-                  ((1124, 713), Scene().star_map(busy=True)), returned(), levy=LevyOptions(recall_limit=1))
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), levy=LevyOptions(auto_recall=True))
     result = game.runner.run()
     assert result.recalls == result.solo == 1 and not game.steps
-    with pytest.raises(CycleError, match="levy_missing"):
-        game.runner._recall()
+    assert game.events.count("levy_recall_wait") == 1
+    assert game.runner.recall_ready_at - game.runner.last_recall_at == pytest.approx(1200)
+
+
+@pytest.mark.parametrize("menu_empty,count", [(True, "0/2"), (False, "0/2"), (False, "?/2")])
+def test_no_usable_recall_returns_to_map_and_can_immediately_join_star(menu_empty, count):
+    close = (390, 200) if menu_empty else (460, 470)
+    game = Replay(Scene().star_map(), *recall_path(menu_empty=menu_empty, count=count),
+                  (close, Scene().star_map(star=True)), ((1876, 591), Scene().war(fighting=True)),
+                  ((1219, 333), Scene().dispatch()), ((755, 861), Scene().star_map(busy=True)), returned(),
+                  levy=LevyOptions(auto_recall=True), points=(98, 68, 68))
+    result = game.runner.run()
+    assert result.recalls == 0 and result.joint == 1 and not game.steps
+    assert (753, 792) not in game.clicks
+    event = "levy_recall_wait" if count == "0/2" else "levy_recall_unreadable"
+    assert next(r["delay"] for r in game.records if r["event"] == event) == (1200 if count == "0/2" else 60)
+
+
+def test_quota_exhausted_during_confirmation_closes_panel_and_resumes_search():
+    game = Replay(Scene().star_map(), *recall_path(),
+                  ("idle", Scene().dispatch(recall=True, count="0/2")), ((460, 470), Scene().star_map()),
+                  ((1879, 673), Scene().star_map().missing()), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), levy=LevyOptions(auto_recall=True))
+    result = game.runner.run()
+    assert result.recalls == 0 and result.solo == 1 and not game.steps
+    assert (753, 792) not in game.clicks and game.events.count("levy_recall_wait") == 1
+
+
+def test_f9_in_recall_selection_never_confirms_or_waits_for_cooldown():
+    game = Replay(Scene().star_map(), *recall_path(), ((460, 470), Scene().star_map()),
+                  levy=LevyOptions(auto_recall=True), points=(90, 90))
+    game.runner.finish_requested = lambda: (909, 584) in game.clicks
+    result = game.runner.run()
+    assert result.reason == "requested" and result.recalls == 0 and not game.steps
+    assert game.now < 5 and (753, 792) not in game.clicks and "levy_recall_wait" not in game.events
+
+
+def test_recall_twice_then_third_after_rolling_cooldown_in_same_run():
+    def recall_and_fight():
+        # Even if the UI still reads 2/2, enforce two uses per rolling window.
+        return [*recall_path(count="2/2"), ((753, 792), Scene().star_map()),
+                ((1879, 673), Scene().star_map().target()), ((1124, 713), Scene().star_map(busy=True)), returned()]
+
+    game = Replay(Scene().star_map(), *recall_and_fight(), *recall_and_fight(),
+                  ((1879, 673), Scene().star_map().missing()), *recall_and_fight(),
+                  levy=LevyOptions(auto_recall=True), points=(98, 88, 78, 78, 68, 68), total_rallies=3)
+    offset = 0
+    game.runner.clock = lambda: game.now + offset
+
+    def advance(key, **fields):
+        nonlocal offset
+        game.emit(key, **fields)
+        if key == "levy_search_retry":
+            assert game.clicks.count((753, 792)) == 2
+            assert 1190 < game.runner.recall_ready_at - game.runner.clock() <= 1200
+            offset += RECALL_WINDOW
+
+    game.runner.emit = advance
+    result = game.runner.run()
+    assert result.recalls == result.solo == 3 and not game.steps
+    assert game.events.count("levy_search_retry") == 1 and game.clicks.count((1878, 812)) == 3
+
+
+def test_consecutive_misses_after_recall_do_not_burn_another_charge():
+    game = Replay(Scene().star_map(), *recall_path(count="2/2"), ((753, 792), Scene().star_map()),
+                  ((1879, 673), Scene().star_map().missing()), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), levy=LevyOptions(auto_recall=True))
+    result = game.runner.run()
+    assert result.recalls == result.solo == 1 and not game.steps and not game.runner.same_search_until
+    assert "levy_recall_wait" not in game.events and "levy_search_retry" in game.events
 
 
 @pytest.mark.parametrize("timeout", (False, True))
@@ -382,7 +461,7 @@ def test_lost_target_searches_again_without_accidental_recall(timeout):
     game = Replay(Scene().star_map(), ((1879, 673), missing),
                   ((1879, 673), Scene().star_map().target()),
                   ((1124, 713), Scene().star_map(busy=True)), returned(),
-                  levy=LevyOptions(recall_limit=int(timeout)))
+                  levy=LevyOptions(auto_recall=timeout))
     result = game.runner.run()
     assert result.solo == 1 and result.recalls == 0 and not game.steps
     assert game.events.count("levy_search_retry") == 1 and game.events.count("round_submitted") == 1
@@ -418,8 +497,8 @@ def test_vanished_card_restarts_from_gold_then_accepts_star_during_backoff(monke
 def test_repeated_misses_respect_stop_time_and_do_not_loop_recalls():
     game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().missing()),
                   ((1879, 673), Scene().star_map().missing()), hours=5/3600,
-                  strict_count=False, total_rallies=None, points=(80, 80), levy=LevyOptions(recall_limit=2))
-    game.runner.after_recall = True
+                  strict_count=False, total_rallies=None, points=(80, 80), levy=LevyOptions(auto_recall=True))
+    game.runner.recall_ready_at = RECALL_WINDOW
     result = game.runner.run()
     assert result.reason == "time_limit" and result.rallies == result.recalls == 0
     assert game.events.count("levy_search_retry") == 2 and not game.steps
@@ -458,6 +537,21 @@ def test_unstable_ap_never_dispatches_another_order():
     assert error.value.code == "levy_ap_mismatch"
     assert game.events.count("round_submitted") == 1 and "round_confirmed" not in game.events
     assert "round_ap_resynced" not in game.events
+
+
+def test_unconfirmed_repair_after_joint_preserves_charge_and_continues_solo():
+    idle = Scene().star_map().add("map_quick_repair", 122, 304, "tribute_loop")
+    feedback = Scene().star_map().add("map_quick_repair", 122, 304, "tribute_loop")
+    feedback.quick_repair_toast = lambda: True
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                  ((1219, 333), Scene().dispatch()), ((755, 861), Scene().star_map(busy=True)),
+                  ("idle", idle), ((145, 327), feedback), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), total_rallies=2,
+                  points=(114, 85, 75, 75), repair_after_rally=True)
+    result = game.runner.run()
+    assert (result.joint, result.solo, result.repairs, result.ap) == (1, 1, 0, 75) and not game.steps
+    assert game.events.count("round_confirmed") == 2 and game.events.count("repair_unconfirmed") == 1
+    assert game.clicks.count((145, 327)) == game.clicks.count((755, 861)) == 1
 
 
 def test_waiting_for_busy_flagship_refreshes_ap_before_the_next_joint():
@@ -643,7 +737,7 @@ def test_cleanup_never_refills_recalls_or_chases_star():
     result = game.runner.run()
     assert result.cleanup == 1 and result.ap == 294 and result.joint == result.refills == 0
     game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().missing()),
-                  strict_count=False, points=(304, 304), levy=LevyOptions(recall_limit=2))
+                  strict_count=False, points=(304, 304), levy=LevyOptions(auto_recall=True))
     game.finish = True
     with pytest.raises(CycleError, match="levy_missing"):
         game.runner.run()

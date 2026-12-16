@@ -50,19 +50,24 @@ class CycleError(Stop):
         super().__init__(detail or code)
 
 
+def repair_event(result: bool | None) -> str:
+    if result is None:
+        return "repair_unconfirmed"
+    return "repair_done" if result else "repair_skipped"
+
+
 @dataclass(frozen=True)
 class LevyOptions:
     solo: bool = True
     priority: bool = True
     auto_refill: bool = True
-    recall_limit: int = 0
+    auto_recall: bool = False
 
     def __post_init__(self) -> None:
         if not (self.solo or self.priority):
             raise CycleError("levy_no_task")
-        if type(self.recall_limit) is not int or not 0 <= self.recall_limit <= 2 or (
-                self.recall_limit and not self.solo):
-            raise CycleError("levy_bad_limit")
+        if type(self.auto_recall) is not bool or (self.auto_recall and not self.solo):
+            raise CycleError("levy_bad_recall")
 
 
 @dataclass(frozen=True)
@@ -112,7 +117,9 @@ class CycleOptions:
     def arguments(self) -> list[str]:
         args = ["--result-timeout", str(self.result_timeout)]
         if self.levy is not None:
-            args.extend(("--levy", "--recall-limit", str(self.levy.recall_limit)))
+            args.append("--levy")
+            if self.levy.auto_recall:
+                args.append("--auto-recall")
             if not self.levy.priority:
                 args.append("--no-joint")
             if not self.levy.solo:
@@ -142,7 +149,7 @@ class CycleGame(Protocol):
     def read_action_points(self) -> AP: ...
     def refill(self, allow_use: Callable[[], bool]) -> bool: ...
     def rally(self, options: CycleOptions) -> str: ...
-    def repair(self) -> bool: ...
+    def repair(self) -> bool | None: ...
 
 
 @dataclass(frozen=True)
@@ -198,7 +205,7 @@ class CycleRunner:
             repaired = self.game.repair()
             if repaired:
                 self.repairs += 1
-            self.emit("repair_done" if repaired else "repair_skipped", repairs=self.repairs)
+            self.emit(repair_event(repaired), repairs=self.repairs)
         afterward = self._points()
         if afterward >= ap:
             raise CycleError("no_ap_decrease", f"AP: {ap} → {afterward}/{CAPACITY}")
@@ -427,7 +434,7 @@ class LiveCycleGame:
                                              hunt_retry_minutes=options.hunt_retry_minutes, emit=self.emit)
         raise AssertionError("unreachable")
 
-    def repair(self) -> bool:
+    def repair(self) -> bool | None:
         return self.loop.repair_fleet()
 
 
@@ -473,7 +480,8 @@ def add_parser(subparsers) -> None:
     parser.add_argument("--no-joint", action="store_true", help="Levy: solo attacks only.")
     parser.add_argument("--joint-only", action="store_true", help="Levy: wait for joint rallies; no solo attacks.")
     parser.add_argument("--no-auto-refill", action="store_true", help="Levy: stop rather than use an AP potion.")
-    parser.add_argument("--recall-limit", type=int, default=0, help="Levy: missing-target station recalls per run (0–2).")
+    parser.add_argument("--auto-recall", action="store_true",
+                        help="Levy: recall ship 1 on missing targets; wait when out of recalls (2 per 20 min).")
     parser.add_argument("--level", type=int, help="Tribute level (default: 3); levy ships must be level 30.")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH)
     stop_mode = parser.add_mutually_exclusive_group()
@@ -496,12 +504,12 @@ def add_parser(subparsers) -> None:
 
 
 def command(args: argparse.Namespace) -> int:
-    if not args.levy and (args.no_joint or args.joint_only or args.no_auto_refill or args.recall_limit):
+    if not args.levy and (args.no_joint or args.joint_only or args.no_auto_refill or args.auto_recall):
         args.tribute_cycle_parser.error("Event options require --levy.")
     if args.levy and args.level not in (None, 30):
         args.tribute_cycle_parser.error("The levy event only supports level 30.")
     try:
-        levy = (LevyOptions(not args.joint_only, not args.no_joint, not args.no_auto_refill, args.recall_limit)
+        levy = (LevyOptions(not args.joint_only, not args.no_joint, not args.no_auto_refill, args.auto_recall)
                 if args.levy else None)
         level = args.level if args.level is not None else (30 if levy else 3)
         cfg = CycleOptions(args.captain, level, args.batch_size, args.hours, args.result_timeout,

@@ -115,18 +115,23 @@ def test_levy_ui_preserves_tribute_and_only_passes_active_options(root):
     app = ui.TributeUI(root, captain="Test captain", english=True)
     saved = app._settings()
     app.activity.set("levy")
-    assert app.recall_spin.instate(["disabled"])
+    assert not hasattr(app, "recall_spin") and "2 per 20 min" in app.recall_check["text"]
     assert app._settings().levy == ui.LevyOptions()
-    app.levy_recall.set(True)
-    app.recall_limit.set("2")
+    assert "--auto-recall" not in app._settings().arguments()
+    app.recall_check.invoke()
     app.levy_refill.set(False)
     app.validate()
-    assert "recall limit: 2" in app.status_text["text"] and not app.recall_spin.instate(["disabled"])
+    assert "auto recall: on" in app.status_text["text"]
+    assert "--auto-recall" in app._settings().arguments()
     for index, title in enumerate(("征缴活动", "徵繳活動", "Levy event")):
         app.lang_box.current(index)
         app._language()
         assert root.title() == title
-        assert app._settings().levy == ui.LevyOptions(auto_refill=False, recall_limit=2)
+        assert app._settings().levy == ui.LevyOptions(auto_refill=False, auto_recall=True)
+        assert "20" in app.recall_check["text"]
+        assert app._event_text(dict(event="repair_unconfirmed"))
+        assert "1200" in app._event_text(dict(event="levy_recall_wait", delay=1200))
+        assert "60" in app._event_text(dict(event="levy_recall_unreadable", delay=60))
         text = app._event_text(dict(event="finished", solo=13, joint=4, ap=120, capacity=300,
                                     refills=1, recalls=0, repairs=2))
         assert "13" in text and "120/300" in text
@@ -136,7 +141,8 @@ def test_levy_ui_preserves_tribute_and_only_passes_active_options(root):
         assert app._event_text(dict(event="levy_input_retry"))
         assert app._event_text(dict(event="levy_refresh_ap"))
     app.levy_solo.set(False)
-    assert app.recall_check.instate(["disabled"]) and app._settings().levy.recall_limit == 0
+    assert app.recall_check.instate(["disabled"]) and not app._settings().levy.auto_recall
+    assert "--auto-recall" not in app._settings().arguments()
     assert "--joint-only" in app._settings().arguments()
     app.levy_priority.set(False)
     app.validate()

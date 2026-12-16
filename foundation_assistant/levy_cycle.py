@@ -6,9 +6,13 @@ import math
 from typing import Callable
 
 from .levy_vision import JOINT_AP, SOLO_AP, LevyView
-from .tribute_cycle import CAPACITY, CycleError, CycleOptions, CycleSummary, Event
+from .tribute_cycle import CAPACITY, CycleError, CycleOptions, CycleSummary, Event, repair_event
 from .tribute_loop import InputNotSent, ObservationTimeout, TributeLoop
 from .tribute_loop_vision import Frame, Point
+
+
+RECALL_WINDOW = 20 * 60
+RECALL_RECHECK = 60
 
 
 @dataclass(frozen=True)
@@ -37,7 +41,8 @@ class LevyRunner:
         self.star_absent: float | None = None
         self.ap = self.solo = self.joint = self.repairs = self.refills = self.recalls = self.cleanup = 0
         self.resynced = 0
-        self.after_recall = False
+        self.last_recall_at: float | None = None
+        self.recall_ready_at = self.same_search_until = 0.0
         self.finishing = ""
 
     def _at_limit(self) -> bool:
@@ -243,9 +248,33 @@ class LevyRunner:
         self._settle("joint")
         return True
 
+    def _defer_recall(self, delay: float, *, empty: bool) -> None:
+        # Only gate the station route. Keep the scheduler, stars, fresh gold
+        # searches and stop controls live for the whole cooldown.
+        self.recall_ready_at = self.clock() + delay
+        self.emit("levy_recall_wait" if empty else "levy_recall_unreadable", delay=math.ceil(delay))
+
+    def _leave_recall(self, *, empty: bool = False) -> None:
+        """Dismiss only a verified recall panel/menu, never a purchase dialog."""
+        view = LevyView(self.io.frame())
+        if view.recall_setup():
+            self.loop.step("收起召回选船页", lambda f: (460, 470) if LevyView(f).recall_setup() else None)
+            self.loop.wait("召回选船页已收起", lambda f: True if (
+                (v := LevyView(f)).recall_menu() or (not v.recall_setup() and v.map)) else None)
+        if LevyView(self.io.frame()).recall_menu():
+            self.loop.step("收起驻地菜单", lambda f: (390, 200) if LevyView(f).recall_menu() else None)
+        self.loop.wait("未提交召回，返回星图", lambda f: True if (
+            (v := LevyView(f)).map and not v.recall_menu() and not v.recall_setup()) else None)
+        if not self._reason():
+            self._defer_recall(RECALL_WINDOW if empty else RECALL_RECHECK, empty=empty)
+            self._ready()
+            self._retry_search("missing")
+
     def _recall(self) -> None:
-        if self.finishing or self.after_recall or self.recalls >= self.cfg.recall_limit:
-            raise CycleError("levy_missing")
+        if (not self.cfg.auto_recall or self.finishing or self._reason()
+                or self.clock() < max(self.recall_ready_at, self.same_search_until)):
+            self._retry_search("missing")
+            return
         self.emit("levy_returning")
         self.loop.step("星云", lambda f: LevyView(f).nebula())
         self.loop.step("星图蓝色驻地（不是母港）", lambda f: LevyView(f).station(), stabilize=True)
@@ -254,16 +283,42 @@ class LevyRunner:
                               "menu" if (v := LevyView(f)).recall_menu() else "planet" if v.planet() else None)
         if page == "planet":
             self.loop.step("星球行（不选玩家）", lambda f: LevyView(f).planet())
-        self.loop.step("驻地召回选船页", lambda f: LevyView(f).recall_menu())
-        self.loop.wait("传送舰队选择", lambda f: True if LevyView(f).recall_setup() else None)
-        self._select_dispatch(recall=True)
-        if not self.loop.step("有剩余次数的单舰召回", lambda f: LevyView(f).recall_confirm(),
-                              timeout=4, before_click=lambda: not self._reason()):
-            raise CycleError("levy_recall_cancelled")
+        menu = self.loop.wait("驻地召回菜单", lambda f: v if (v := LevyView(f)).recall_menu() else None)
+        if menu.recall_menu_empty() or self._reason():
+            self._leave_recall(empty=True)
+            return
+        try:
+            self.loop.step("驻地召回选船页", lambda f: LevyView(f).recall_menu(), stabilize=True)
+            remaining = self.loop.wait("传送舰队选择和剩余次数", lambda f: LevyView(f).recall_remaining(), 6)
+        except (ObservationTimeout, InputNotSent):
+            remaining = None
+        if not remaining or self._reason():
+            self._leave_recall(empty=remaining == 0)
+            return
+        try:
+            self._select_dispatch(recall=True)
+            sent = self.loop.step("有剩余次数的单舰召回", lambda f: LevyView(f).recall_confirm(remaining),
+                                  timeout=4, stabilize=True, before_click=lambda: not self._reason())
+        except (ObservationTimeout, InputNotSent):
+            # No submission. A changed count or unverified button must not
+            # lead to a charge.
+            sent = False
+        if not sent:
+            self._leave_recall(empty=LevyView(self.io.frame()).recall_remaining() == 0)
+            return
         self.recalls += 1
-        self.after_recall = True
+        now = self.clock()
+        previous, self.last_recall_at = self.last_recall_at, now
+        # Do not burn both charges on identical misses after returning home.
+        # A verified new sortie clears this guard, not the rolling quota.
+        self.same_search_until = now + RECALL_WINDOW
         self.unreachable.clear()
         self.emit("levy_recall_sent", recalls=self.recalls)
+        if previous is not None and now - previous < RECALL_WINDOW:
+            self._defer_recall(previous + RECALL_WINDOW - now, empty=True)
+        elif remaining == 1:
+            # One charge was used outside this run; its expiry is unknown.
+            self._defer_recall(RECALL_WINDOW, empty=True)
         self.loop.wait("召回后已返回星图", Frame.repair_view, 18)
         self._ready()
 
@@ -328,10 +383,7 @@ class LevyRunner:
         if result == "refill":
             self._refill(SOLO_AP)
         elif result == "missing":
-            if not self._reason() and not self.after_recall and self.recalls < self.cfg.recall_limit:
-                self._recall()
-            else:
-                self._retry_search("missing")
+            self._recall()
         else:
             self._settle("solo")
 
@@ -346,11 +398,10 @@ class LevyRunner:
     def _repair_returned(self) -> None:
         if self.options.repair_after_rally:
             view = self.loop.wait("维修前星图", Frame.repair_view)
-            if view.button is not None and self.loop.repair_fleet():
+            repaired = self.loop.repair_fleet() if view.button is not None else False
+            if repaired:
                 self.repairs += 1
-                self.emit("repair_done", repairs=self.repairs)
-            else:
-                self.emit("repair_skipped", repairs=self.repairs)
+            self.emit(repair_event(repaired), repairs=self.repairs)
 
     def _check_charge(self, cost: int) -> tuple[int, str]:
         """Only after observed departure and return. Never send an order here."""
@@ -432,7 +483,7 @@ class LevyRunner:
             self.solo += 1
         if self.finishing:
             self.cleanup += 1
-        self.after_recall = False
+        self.same_search_until = 0.0
         self.retry_star = 0
         self.retry_solo = 0
         self.search_misses = 0
