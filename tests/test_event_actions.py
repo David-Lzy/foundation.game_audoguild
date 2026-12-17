@@ -114,6 +114,26 @@ def test_full_lead_replay_with_or_without_wrong_system(jump):
     assert game.clicks.count((755, 858)) == (2 if jump == "after" else 1)
 
 
+def test_lead_tracks_slow_drift_but_rejects_fast_pan(monkeypatch):
+    # The red target card follows a moving ship, unlike the gold setup.
+    game = Replay(Scene().star_map(), ((962, 718), setup()),
+                  ((755, 858), Scene().star_map(busy=True)), levy=LevyOptions(lead_per_hour=2))
+    speed = 400
+    def drifting_target(self, level):
+        x = 960 + round(game.now * speed)
+        return (x, 718) if x < 1700 else None
+
+    monkeypatch.setattr(EventView, "lead_target", drifting_target)
+    with pytest.raises(ObservationTimeout):
+        game.runner._lead_once(140)
+    assert not game.clicks and not game.runner.lead_times
+    speed = 40
+    game.now = 0
+    assert game.runner._lead_once(140)
+    assert game.clicks == [(962, 718), (755, 858)]
+    assert len(game.runner.lead_times) == 1
+
+
 def test_lead_hourly_budget_expires_in_rolling_order_and_does_not_block_solo():
     game = Replay(Scene().star_map().add("events", 1854, 179),
                   ((1879, 673), Scene().star_map().target()),
@@ -174,6 +194,53 @@ def test_no_jump_on_ambiguous_banner_or_unconfirmed_departure():
         game.runner.actions.jump(120, (960, 718), timeout=4)
     assert game.events == ["jump_sent"] and game.loop.unverified and not game.steps
     assert not EventView(setup()).wrong_system()
+
+
+def retained_lead(ap="298"):
+    screen = setup()
+    screen.add("ap_icon", 1830, 22)
+    screen.lines[(1848, 19, 1906, 50)] = ap
+    return screen
+
+
+def test_still_open_lead_requires_proof_of_no_debit_and_continues_from_map():
+    game = Replay(retained_lead(), ((460, 470), Scene().star_map()),
+                  ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  points=(298, 298, 298, 298, 288, 288), levy=LevyOptions(lead_per_hour=10))
+    r = game.runner
+    r.ap = 296
+    r.ap_checked = -240
+    r.lead_times.extend([-220, 0])
+    r._settle("lead")
+    assert r.ap == 298 and r.led == 0 and list(r.lead_times) == [-220]
+    assert game.clicks == [(460, 470)] and game.events.count("ap_read") == 3
+    assert game.events.count("round_no_charge") == 1 and r.retry_lead > game.now
+    assert r.run(resume=True).solo == 1 and not game.steps
+    assert game.events.count("round_confirmed") == 1
+
+
+@pytest.mark.parametrize("ap,retry", [("266", True), ("?", True), ("350", True), ("296", False)])
+def test_ambiguous_or_charged_lead_never_clicks(ap, retry):
+    game = Replay(retained_lead(ap), retry_forever=retry)
+    game.runner.ap = 296
+    game.runner.lead_times.append(0)
+    with pytest.raises(CycleError) as exc:
+        game.runner._settle("lead")
+    assert exc.value.code == "levy_not_departed" and not game.clicks
+    assert game.runner.lead_times and "round_no_charge" not in game.events
+
+
+@pytest.mark.parametrize("busy,points", [(True, ()), (False, (296, 266))])
+def test_dismissed_lead_late_departure_or_debit_never_starts_another(busy, points):
+    game = Replay(retained_lead("296"), ((460, 470), Scene().star_map(busy=busy)), points=points)
+    game.runner.ap = 296
+    game.runner.lead_times.append(0)
+    with pytest.raises(CycleError) as exc:
+        game.runner._settle("lead")
+    assert exc.value.code == "levy_not_departed"
+    assert game.clicks == [(460, 470)] and game.runner.lead_times
+    assert not {"round_confirmed", "round_no_charge"}.intersection(game.events)
 
 
 def test_tribute_jump_rechecks_ap_and_researches_only_once():

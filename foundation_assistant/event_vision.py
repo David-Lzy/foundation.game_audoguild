@@ -131,6 +131,13 @@ class EventView(LevyView):
                 return button.center
         return None
 
+    def open_lead_ap(self) -> int | None:
+        """Read the HUD only on the still-open, first-slot 30 AP setup."""
+        if not self.lead_confirm() or not self.find("ap_icon", (1800, 5, 1860, 68), 0.82):
+            return None
+        amount = compact(self.f.line((1848, 19, 1906, 50)))
+        return int(amount) if re.fullmatch(r"[0-9]{1,4}", amount) else None
+
     def orbit_target(self, level: int) -> Point | None:
         badge = self.find("lead_badge", (520, 186, 1400, 808), 0.85)
         if not badge:
@@ -154,6 +161,45 @@ class EventView(LevyView):
                 patch = self.f.crop((x-28, y-28, x+28, y+28))
                 if np.max(patch.std(axis=(0, 1))) < 10 and patch.max() < 221:
                     return x, y
+        return None
+
+    @cached_property
+    def home_surface(self) -> Point | None:
+        """Locate the home planet even if the entire action row is offscreen."""
+        mask = cv2.inRange(self.f.bgr, (70, 155, 224), (137, 202, 255))
+        for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, w, h = cv2.boundingRect(contour)
+            if not (335 <= w <= 341 and 41 <= h <= 45 and 30 <= x <= 1540 and 130 <= y <= 1010):
+                continue
+            # Amber occupation bar below a navy title on a pale panel.
+            title = self.f.crop((x + 155, y - 84, x + 275, y - 30))
+            gap = self.f.crop((x + 10, y - 11, x + 320, y - 3))
+            if (np.mean(cv2.inRange(title, (48, 32, 11), (78, 62, 40)) > 0) < 0.8
+                    or np.mean(gap.min(axis=2) > 192) < 0.9):
+                continue
+            house = self.f.crop((x + 154, y - 124, x + 184, y - 95))
+            if (np.mean(cv2.inRange(house, (0, 145, 65), (50, 244, 165)) > 0) < 0.64
+                    or np.mean(cv2.inRange(house, (0, 29, 0), (58, 96, 67)) > 0) < 0.10):
+                continue
+            if compact(self.f.line((x + 16, y + 7, x + 81, y + 36))) not in {"佔領值", "占領值", "占领值"}:
+                continue
+            if not re.fullmatch(r"[0-9]{1,4}", compact(self.f.line((x + 250, y + 7, x + 288, y + 35)))):
+                continue
+            # This estimated centre is for panning only, never a click point.
+            return x + 169, y + 156
+        return None
+
+    def home_pan(self) -> tuple[Point, Point] | None:
+        planet = self.home_surface
+        if not planet or planet[1] <= 510:
+            return None
+        distance = min(570, planet[1] - 420)
+        for x, y in ((315, 788), (1590, 783), (450, 771), (1500, 741)):
+            if abs(planet[0] - x) < 310:
+                continue
+            patch = self.f.crop((x - 24, y - 24, x + 24, y + 24))
+            if np.max(patch.std(axis=(0, 1))) < 6 and patch.max() < 215:
+                return (x, y), (x, y - distance)
         return None
 
     def jump(self) -> Point | None:

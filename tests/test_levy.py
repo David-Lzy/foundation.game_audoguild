@@ -12,6 +12,7 @@ from PIL import Image
 import pytest
 
 from foundation_assistant import tribute_cycle
+from foundation_assistant.event_vision import EventView
 from foundation_assistant.games import get_profile
 from foundation_assistant.levy_cycle import RECALL_WINDOW, LevyRunner
 from foundation_assistant.levy_vision import Joint, LevyView, seconds
@@ -435,6 +436,72 @@ def test_refill_when_needed_once_uses_correct_threshold_and_stops_on_hard_limit(
     assert not game.clicks
 
 
+def home_card(y=774):
+    # Header, home icon and occupation bar. No recall button in the low view.
+    scene = Scene()
+    scene.bgr[y-94:y-13, 783:1155] = (63, 45, 24)
+    scene.bgr[y-13:y, 783:1155] = (211, 219, 215)
+    scene.bgr[y-124:y-95, 954:984] = (13, 195, 113)
+    scene.bgr[y-120:y-110, 961:977] = (5, 52, 38)
+    scene.bgr[y:y+43, 800:1138] = (96, 181, 245)
+    scene.lines[(816, y+7, 881, y+36)] = "佔領值"
+    scene.lines[(1050, y+7, 1088, y+35)] = "200"
+    return scene
+
+
+def test_home_pan_requires_low_verified_card_and_blank_space():
+    assert EventView(home_card()).home_pan() == ((315, 788), (315, 278))
+    assert EventView(home_card(256)).home_pan() is None
+    other = home_card()
+    other.bgr[650:679, 954:984] = 0
+    assert EventView(other).home_pan() is None
+    obscured = home_card()
+    obscured.bgr[700:830] = 255
+    assert EventView(obscured).home_pan() is None
+    busy = home_card()
+    for x in (315, 1590, 450, 1500):
+        busy.bgr[705:850, x-30:x+30] = 255
+    assert EventView(busy).home_surface and EventView(busy).home_pan() is None
+
+
+@pytest.mark.parametrize("collapsed", [False, True])
+def test_recall_pans_clipped_home_then_reacquires_menu(collapsed):
+    path = recall_path(chooser=True)
+    position, menu = path[-2]
+    path[-2] = (position, home_card())
+    if collapsed:
+        path.insert(-1, ((959, 420), menu))
+    game = Replay(Scene().star_map(), *path[1:], ((753, 792), Scene().star_map()),
+                  levy=LevyOptions(auto_recall=True))
+    gestures = []
+
+    def drag(start, end):
+        gestures.append((start, end))
+        game.current = Scene().star_map().add("arrow", 932, 245) if collapsed else menu
+
+    game.drag = drag
+    game.runner._recall()
+    assert gestures == [((315, 788), (315, 278))]
+    assert game.events.count("levy_home_pan") == game.events.count("levy_recall_sent") == 1
+    assert game.clicks[-2:] == [(909, 584), (753, 792)] and not game.steps
+
+
+def test_hidden_joint_hud_pans_once_without_repeating_join():
+    game = Replay(home_card(), points=(150,))
+    gestures = []
+
+    def drag(start, end):
+        gestures.append((start, end))
+        game.current = Scene().star_map(busy=True)
+        game.steps.extend([("idle", game.current), returned()])
+
+    game.drag = drag
+    game.runner.ap = 179
+    game.runner._settle("joint")
+    assert len(gestures) == game.events.count("levy_departed") == game.runner.joint == 1
+    assert not game.clicks and game.events.count("round_submitted") == 1
+
+
 def recall_path(*, chooser=False, count="1/2", menu_empty=False):
     menu = Scene().add("recall", 880, 564).add("port", 789, 559).add("recall_label", 887, 628)
     if menu_empty:
@@ -686,6 +753,54 @@ def test_no_short_return_credit_without_all_evidence(case):
     assert error.value.code in {"levy_not_departed", "levy_ap_mismatch"}
     assert game.events.count("round_submitted") == 1 and "round_confirmed" not in game.events
     assert "repair_done" not in game.events and not game.steps
+
+
+def test_joint_can_return_after_480_seconds_without_a_second_submission():
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                  ((1219, 333), Scene().dispatch()), ((755, 861), Scene().star_map(busy=True)),
+                  points=(226, 199, 199), result_timeout=480)
+    original_pause = game.pause
+    idle = Scene().star_map()
+
+    def delay_return(seconds):
+        if "levy_departed" in game.events and game.now < 480:
+            game.now += 480
+        if game.now > 485:
+            game.current = idle
+        original_pause(seconds)
+
+    game.pause = delay_return
+    result = game.runner.run()
+    assert (result.joint, result.ap) == (1, 199)
+    assert game.events.count("levy_wait_return") == game.events.count("round_submitted") == 1
+    assert game.events.count("levy_departed") == game.events.count("round_confirmed") == 1
+    assert game.clicks == [(1876, 591), (1219, 333), (755, 861)]
+
+
+@pytest.mark.parametrize("stop", ["disabled", "time", "finish", "disconnect"])
+def test_extended_observation_never_replays_or_overrides_a_stop(stop):
+    game = Replay(Scene().star_map(busy=True), points=(), result_timeout=60,
+                  retry_forever=stop != "disabled", hours=62 / 3600 if stop == "time" else None,
+                  total_rallies=None, strict_count=False)
+    original_pause = game.pause
+
+    def advance(seconds):
+        if game.now < 60:
+            game.now = 60
+        elif stop == "finish":
+            game.finish = True
+        elif stop == "disconnect":
+            game.current = GameDisconnected("offline")
+        original_pause(seconds)
+
+    game.pause = advance
+    with pytest.raises(GameDisconnected if stop == "disconnect" else CycleError) as error:
+        game.runner._settle("joint")
+    if stop != "disconnect":
+        assert error.value.code == "levy_unsettled"
+    assert not game.clicks and "round_confirmed" not in game.events
+    assert game.events.count("levy_wait_return") == int(stop != "disabled")
+    assert game.events.count("round_submitted") == 1
 
 
 def test_unstable_ap_never_dispatches_another_order():

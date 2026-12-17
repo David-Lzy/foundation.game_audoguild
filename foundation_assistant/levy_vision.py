@@ -250,7 +250,8 @@ class LevyView:
 
     def surface(self) -> Point | None:
         # The station locator is above the planet, not the planet itself.
-        arrow = self.find("arrow", (844, 342, 1076, 822), 0.84)
+        # After an upward pan the marker is above the original search band.
+        arrow = self.find("arrow", (844, 112, 1076, 910), 0.84)
         if self.map and arrow and abs(arrow.center[0]-960) < 54:
             return arrow.center[0], arrow.center[1]+146
         return None

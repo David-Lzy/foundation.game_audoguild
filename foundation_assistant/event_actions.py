@@ -13,6 +13,23 @@ class EventActions:
         self.loop, self.emit, self.stopping = loop, emit, stopping
         self.next_fill = self.next_jump = 0.0
 
+    def pan_home(self, view: EventView) -> bool:
+        """Only drag blank space beside a twice-verified low home planet."""
+        gesture = view.home_pan()
+        if not gesture or self.stopping():
+            return False
+        self.loop.io.pause(0.2)
+        latest = EventView(self.loop.io.frame()).home_pan()
+        if not latest or latest[0] != gesture[0] or abs(latest[1][1] - gesture[1][1]) > 6 or self.stopping():
+            return False
+        try:
+            self.loop.io.drag(*latest)
+        except RetryBeforeInput:
+            return False
+        self.emit("levy_home_pan")
+        self.loop.io.pause(0.85)
+        return True
+
     def deploy(self) -> bool:
         """Only use the prompted free, one-click action on the first fleet."""
         if self.stopping() or self.loop.clock() < self.next_fill:

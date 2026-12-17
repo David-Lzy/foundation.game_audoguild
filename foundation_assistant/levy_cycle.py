@@ -322,7 +322,9 @@ class LevyRunner:
                 return v.lead_target(level) if v.ready() else None
 
             card = self.loop.wait("联合征缴舰队等级和红色集结 30", target, 9)
-            if not self.loop.step("主动集结目标", target, timeout=5, stabilize=True,
+            # Like the solo card, this button follows a moving target. Sample
+            # closer together without relaxing the two-frame position check.
+            if not self.loop.step("主动集结目标", target, timeout=5, stabilize=True, sample_interval=0.06,
                                   before_click=self._lead_due):
                 return False
             self.loop.wait("主动集结选船页", lambda f: EventView(f).lead_setup() or None, 7)
@@ -423,11 +425,25 @@ class LevyRunner:
         self.emit("levy_returning")
         self.loop.step("星云", lambda f: LevyView(f).nebula())
         self.loop.step("星图蓝色驻地（不是母港）", lambda f: LevyView(f).station(), stabilize=True)
-        self.loop.step("驻地蓝色定位标记下的星球", lambda f: LevyView(f).surface(), timeout=16, stabilize=True)
-        page = self.loop.wait("选择目标中的星球或驻地菜单", lambda f:
-                              "menu" if (v := LevyView(f)).recall_menu() else "planet" if v.planet() else None)
-        if page == "planet":
-            self.loop.step("星球行（不选玩家）", lambda f: LevyView(f).planet())
+        # A pan invalidates every point, including the blue locator. Reacquire
+        # the menu or the planet, never derive a recall click from drag distance.
+        for attempt in range(2):
+            if not self.loop.step("驻地蓝色定位标记下的星球", lambda f: LevyView(f).surface(), timeout=16,
+                                  stabilize=True, before_click=lambda: not self._reason()):
+                return
+            page = self.loop.wait("选择目标中的星球或驻地菜单", lambda f:
+                                  "planet" if (v := EventView(f)).planet() else
+                                  "home" if v.recall_menu() or v.home_surface else None)
+            if page == "planet":
+                self.loop.step("星球行（不选玩家）", lambda f: LevyView(f).planet())
+            home = self.loop.wait("驻地信息卡或召回菜单", lambda f:
+                                  v if (v := EventView(f)).recall_menu() or v.home_surface else None)
+            if attempt or not self.actions.pan_home(home):
+                break
+            # Some clients collapse the menu when the map is dragged.
+            after = EventView(self.io.frame())
+            if after.recall_menu() or not after.surface():
+                break
         menu = self.loop.wait("驻地召回菜单", lambda f: v if (v := LevyView(f)).recall_menu() else None)
         if menu.recall_menu_empty() or self._reason():
             self._leave_recall(empty=True)
@@ -605,6 +621,26 @@ class LevyRunner:
             delay = min(12, delay * 2)
         raise CycleError("levy_ap_mismatch", f"AP: {self.ap} → {after} (cost {cost})")
 
+    def _dismiss_unaccepted_lead(self) -> None:
+        """Dismiss a retained setup, never re-click the order or assume success."""
+        def dismiss(f: Frame) -> Point | None:
+            ap = EventView(f).open_lead_ap()
+            if ap is None or not math.isfinite(self.ap_checked):
+                return None
+            recovered = math.ceil((self.clock() - self.ap_checked) / 180)
+            if self.ap <= ap <= self.ap + recovered:
+                return (460, 470)
+            return None
+
+        self.emit("lead_verify_open", ap_before=self.ap)
+        try:
+            self.loop.step("未出发且未扣费的主动集结面板", dismiss, timeout=3,
+                           stabilize=True, sample_interval=0.4)
+            self.loop.wait("关闭集结设置后返回星图", Frame.repair_view, 8)
+        except (ObservationTimeout, InputNotSent) as exc:
+            raise CycleError("levy_not_departed", str(exc)) from exc
+        self.io.pause(0.5)
+
     def _verify_idle_miss(self) -> int:
         """No departure or wrench: only prove *no charge*, never a success."""
         before_time = self.ap_checked
@@ -640,10 +676,38 @@ class LevyRunner:
         departed = False
         idle_miss = False
         idle_since = None
+        open_since = None
+        panned = False
+        departure_check = start + 16
         deadline = start + self.options.result_timeout
-        while self.clock() < deadline:
-            v = LevyView(self.io.frame())
+        overdue = False
+        while True:
+            now = self.clock()
+            # A long march is not a failed submission. Keep the same pending
+            # order, observe only, and never retry the dispatch on a timeout.
+            if overdue and self._reason():
+                raise CycleError("levy_unsettled")
+            if now >= deadline:
+                if not departed or not self.options.retry_forever or self.finishing or self._reason():
+                    raise CycleError("levy_unsettled")
+                overdue = True
+                self.emit("levy_wait_return", activity=kind, elapsed=int(now - start))
+                deadline = now + self.options.result_timeout
+            v = EventView(self.io.frame())
             ship = v.first()
+            # The planet panel can obscure the fleet column immediately after
+            # joining. Uncover it once; never click Recall or repeat Join.
+            if (kind == "joint" and self.options.retry_forever and not panned and not ship
+                    and not v.map and now - start >= 2 and self.actions.pan_home(v)):
+                panned = True
+                departure_check = self.clock() + 16
+                idle_since = None
+                continue
+            if kind == "lead" and not departed and self.options.retry_forever and not ship and v.lead_setup():
+                if open_since is None:
+                    open_since = self.clock()
+            else:
+                open_since = None
             # A previous repair icon, the second/third ship's timer or the same
             # starred rally persisting on the map says nothing about this order.
             if ship and ship.deployed:
@@ -664,18 +728,27 @@ class LevyRunner:
                     break
             else:
                 idle_since = None
-            if not departed and elapsed >= 16 and not fresh:
+            if not departed and self.clock() >= departure_check and not fresh:
                 if kind == "solo" and wrench_clear and ship and ship.selected and ship.idle:
                     idle_miss = True
                     break
+                if open_since is not None and self.clock() - open_since >= 2:
+                    self._dismiss_unaccepted_lead()
+                    idle_miss = True
+                    break
                 raise CycleError("levy_not_departed")
-            self.io.pause(0.1 if not departed and elapsed < 3 else 0.4)
-        else:
-            raise CycleError("levy_unsettled")
+            if overdue:
+                self.io.pause(1)
+            else:
+                self.io.pause(0.1 if not departed and elapsed < 3 else 0.4)
         cost = SOLO_AP if kind == "solo" else JOINT_AP
         before = self.ap
         if idle_miss:
             self.ap, outcome = self._verify_idle_miss(), "round_no_charge"
+            if kind == "lead" and self.lead_times:
+                # The setup persisted AND three independent profile reads
+                # verified no debit. Release only this rejected reservation.
+                self.lead_times.pop()
         else:
             if not departed:
                 self.emit("levy_verify_short_return")
