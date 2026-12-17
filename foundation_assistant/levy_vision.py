@@ -109,12 +109,17 @@ class LevyView:
         ship = self.first()
         return bool(ship and ship.selected and ship.idle)
 
+    @cached_property
+    def vessel_title(self) -> TemplateMatch | None:
+        # Even an unreadable level or price is evidence that a card opened.
+        return self.find("vessel", (105, 115, 1834, 865), 0.86)
+
     def attack(self) -> Point | None:
         if not self.ready():
             return None
         # The card follows a moving ship. Match all its fields relative to
         # one title, not against arbitrary red buttons elsewhere in the map.
-        title = self.find("vessel", (105, 115, 1834, 865), 0.86)
+        title = self.vessel_title
         if not title:
             return None
         xy = title.center

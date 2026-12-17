@@ -610,6 +610,84 @@ def test_lost_target_searches_again_without_accidental_recall(timeout):
     assert game.events.count("levy_search_retry") == 1 and game.events.count("round_submitted") == 1
 
 
+def test_three_empty_gold_searches_recall_once_then_solo_even_if_more_timeouts():
+    # Reproduce repeated target timeouts without a recognized no-target toast.
+    home = Scene().star_map()
+    empty = [((1879, 673), home)] * 3
+    game = Replay(home, *empty, *recall_path(chooser=True, count="2/2")[1:],
+                  ((753, 792), home), *empty,
+                  ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(),
+                  levy=LevyOptions(auto_recall=True), points=(169, 159, 159))
+    result = game.runner.run()
+    assert (result.recalls, result.solo, result.ap) == (1, 1, 159) and not game.steps
+    assert game.clicks[:4] == [(1879, 673)] * 3 + [(1878, 812)]
+    assert game.clicks.count((753, 792)) == game.events.count("levy_timeout_recall") == 1
+    assert "levy_returning" not in game.events and game.events.count("round_submitted") == 1
+    retries = [row for row in game.records if row["event"] == "levy_search_retry"]
+    assert [(r["timeouts"], r["threshold"]) for r in retries[:2]] == [(1, 3), (2, 3)]
+    assert len(retries) == 5 and all(r["recall_wait"] > 0 for r in retries[2:])
+    assert not game.runner.target_timeouts
+
+
+@pytest.mark.parametrize("block", ["disabled", "cooldown", "partial_card", "input", "unstable"])
+def test_only_eligible_target_timeouts_advance_recall_streak(monkeypatch, block):
+    home = Scene().star_map()
+    screen = Scene().star_map().target(cost="30") if block == "partial_card" else home
+    game = Replay(home, ((1879, 673), screen), levy=LevyOptions(auto_recall=block != "disabled"))
+    runner = game.runner
+    runner.ap = 169
+    runner.search_misses = 14  # The generic backoff is not the recall trigger.
+    runner.target_timeouts = 2
+    if block == "cooldown":
+        runner.recall_ready_at = RECALL_WINDOW
+    elif block == "input":
+        reject_three_presses(monkeypatch, game, (1879, 673))
+    elif block == "unstable":
+        positions = iter([(1124, 713)])
+        monkeypatch.setattr(LevyView, "attack", lambda _v: next(positions, None))
+    runner._solo()
+    assert not runner.target_timeouts and not runner.recalls
+    assert game.clicks == ([] if block == "input" else [(1879, 673)])
+    assert game.events == ["levy_search_retry"]
+    assert game.records[0]["reason"] == {"input": "icon", "unstable": "unstable"}.get(block, "target")
+    assert ("recall_wait" in game.records[0]) == (block == "cooldown")
+
+
+def test_late_target_cancels_recall_even_if_card_vanishes_again():
+    game = Replay(Scene().star_map().target(), returned(), levy=LevyOptions(auto_recall=True))
+    game.runner.target_timeouts = 2
+    game.runner._recall(timeouts=3)
+    assert not game.clicks and not game.runner.recalls and not game.runner.target_timeouts
+    assert game.events == ["levy_timeout_recall", "levy_search_retry"]
+
+
+@pytest.mark.parametrize("interrupt", ["star", "finish"])
+def test_star_or_finish_before_timeout_recall_never_opens_station(interrupt):
+    steps = [((1879, 673), Scene().star_map())]
+    if interrupt == "star":
+        steps.extend([((1876, 591), Scene().war()), ((1219, 333), Scene().dispatch()),
+                      ((755, 861), Scene().star_map(busy=True)), returned()])
+    game = Replay(Scene().star_map(), *steps, levy=LevyOptions(auto_recall=True),
+                  points=(90, 60, 60) if interrupt == "star" else (90, 90))
+    game.runner.target_timeouts = 2
+
+    def on_event(key, **data):
+        game.emit(key, **data)
+        if key == "levy_timeout_recall":
+            game.finish = interrupt == "finish"
+            game.current = Scene().star_map(star=not game.finish)
+
+    game.runner.emit = on_event
+    result = game.runner.run()
+    assert not game.steps and result.recalls == 0 and (1878, 812) not in game.clicks
+    assert game.events.count("levy_timeout_recall") == 1 and not game.runner.target_timeouts
+    if interrupt == "star":
+        assert result.joint == 1 and "levy_preempt" in game.events
+    else:
+        assert result.reason == "requested" and "round_submitted" not in game.events
+
+
 def test_card_moves_between_frames_only_click_the_new_stable_button(monkeypatch):
     positions = iter([(1124, 713), (1124, 713), (1179, 702), None, (1192, 704), (1193, 705)])
     monkeypatch.setattr(LevyView, "attack", lambda _view: next(positions))

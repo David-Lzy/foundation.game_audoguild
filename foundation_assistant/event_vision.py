@@ -133,7 +133,9 @@ class EventView(LevyView):
 
     def open_lead_ap(self) -> int | None:
         """Read the HUD only on the still-open, first-slot 30 AP setup."""
-        if not self.lead_confirm() or not self.find("ap_icon", (1800, 5, 1860, 68), 0.82):
+        # The HUD centres the amount and icon together. With two digits the
+        # 21 px icon starts at x=1840, just outside the old right boundary.
+        if not self.lead_confirm() or not self.find("ap_icon", (1800, 5, 1872, 68), 0.82):
             return None
         amount = compact(self.f.line((1848, 19, 1906, 50)))
         return int(amount) if re.fullmatch(r"[0-9]{1,4}", amount) else None

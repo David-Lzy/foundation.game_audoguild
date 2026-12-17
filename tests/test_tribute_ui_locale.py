@@ -129,6 +129,10 @@ def test_levy_ui_preserves_tribute_and_only_passes_active_options(root):
         assert root.title() == title
         assert app._settings().levy == ui.LevyOptions(auto_refill=False, auto_recall=True)
         assert "20" in app.recall_check["text"]
+        assert "3" in app.recall_check["text"]
+        assert "2/3" in app._event_text(dict(event="levy_search_retry", timeouts=2, threshold=3, delay=4))
+        assert "900" in app._event_text(dict(event="levy_search_retry", recall_wait=900, delay=12))
+        assert "3" in app._event_text(dict(event="levy_timeout_recall", timeouts=3))
         assert app._event_text(dict(event="repair_unconfirmed"))
         assert "1200" in app._event_text(dict(event="levy_recall_wait", delay=1200))
         assert "60" in app._event_text(dict(event="levy_recall_unreadable", delay=60))
@@ -182,3 +186,41 @@ def test_active_rallies_opt_in_limit_and_shared_navigation_controls(root):
     app.activity.set("tribute")
     assert "--lead-per-hour" not in app._settings().arguments()
     assert app._settings().tribute_jump
+
+
+def test_lead_retry_controls_preview_and_translated_cooldown_messages(root):
+    app = ui.TributeUI(root, captain="Test captain", english=True)
+    app.activity.set("levy")
+    assert app.lead_retry_spin.instate(["disabled"]) and app.lead_retry_minutes.get() == "30"
+    assert "--lead-retry-minutes" not in app._settings().arguments()
+    app.lead_enabled.set(True)
+    assert not app.lead_retry_spin.instate(["disabled"])
+    for bad in ("", "1.5", "0", "1441"):
+        app.lead_retry_minutes.set(bad)
+        app.validate()
+        assert app.status[0] == "invalid_lead_retry_minutes"
+    app.lead_retry_minutes.set("23")
+    args = app._settings().arguments()
+    assert args[args.index("--lead-retry-minutes") + 1] == "23"
+    app.validate()
+    for index in range(3):
+        app.lang_box.current(index)
+        app._language()
+        assert "23" in app.status_text["text"]
+        for solo, priority, key in ((True, True, "levy_both"), (True, False, "levy_only_solo"),
+                                    (False, True, "levy_only_joint"), (False, False, "lead_wait_only")):
+            message = app._event_text(dict(event="lead_cooldown", minutes=23, solo=solo, priority=priority))
+            assert "23" in message and ui.tr(app.lang, key) in message
+    app.running = True
+    app._run_controls()
+    assert app.lead_retry_spin.instate(["disabled"])
+    app.running = False
+    app._run_controls()
+    assert not app.lead_retry_spin.instate(["disabled"])
+    app.activity.set("tribute")
+    assert "--lead-retry-minutes" not in app._settings().arguments()
+    app.activity.set("levy")
+    assert app._settings().levy.lead_retry_minutes == 23
+    app.lead_enabled.set(False)
+    app.lead_retry_minutes.set("bad")
+    assert app.lead_retry_spin.instate(["disabled"]) and app._settings().levy == ui.LevyOptions()

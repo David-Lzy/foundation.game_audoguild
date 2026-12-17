@@ -33,11 +33,13 @@ from foundation_assistant.win.window import GameWindow, find_game_window
 CAPACITY = 300
 DEFAULT_BATCH = 8
 DEFAULT_TIMEOUT = 480
+DEFAULT_LEAD_RETRY_MINUTES = 30
 MIN_RESULT_TIMEOUT = 60
 MAX_BATCH = CAPACITY // AP_COST
 MAX_TOTAL_RALLIES = 10_000
 MAX_HUNT_RETRY_MINUTES = 30
 MAX_LEADS_PER_HOUR = 60
+MAX_LEAD_RETRY_MINUTES = 24 * 60
 FOCUS_TIMEOUT = 30
 FOCUS_RETRY_DELAY = 0.55
 FOCUS_SETTLE = 0.16
@@ -67,10 +69,13 @@ class LevyOptions:
     auto_refill: bool = True
     auto_recall: bool = False
     lead_per_hour: int = 0
+    lead_retry_minutes: int = DEFAULT_LEAD_RETRY_MINUTES
 
     def __post_init__(self) -> None:
         if type(self.lead_per_hour) is not int or not 0 <= self.lead_per_hour <= MAX_LEADS_PER_HOUR:
             raise CycleError("invalid_lead_limit")
+        if type(self.lead_retry_minutes) is not int or not 1 <= self.lead_retry_minutes <= MAX_LEAD_RETRY_MINUTES:
+            raise CycleError("invalid_lead_retry_minutes")
         if not (self.solo or self.priority or self.lead_per_hour):
             raise CycleError("levy_no_task")
         if type(self.auto_recall) is not bool or (self.auto_recall and not self.solo):
@@ -133,7 +138,8 @@ class CycleOptions:
         if self.levy is not None:
             args.append("--levy")
             if self.levy.lead_per_hour:
-                args.extend(("--lead-per-hour", str(self.levy.lead_per_hour)))
+                args.extend(("--lead-per-hour", str(self.levy.lead_per_hour),
+                             "--lead-retry-minutes", str(self.levy.lead_retry_minutes)))
             if self.levy.auto_recall:
                 args.append("--auto-recall")
             if not self.levy.priority:
@@ -611,6 +617,8 @@ def add_parser(subparsers) -> None:
     parser.add_argument("--no-solo", action="store_true", help="Levy: disable level 30 solo attacks.")
     parser.add_argument("--lead-per-hour", type=int, default=0,
                         help="Levy: initiate rallies on the lowest Disruption fleet, 1–60 per rolling hour (0 off).")
+    parser.add_argument("--lead-retry-minutes", type=int,
+                        help="Minutes before leading again after a verified no-charge rally (1–1440, default: 30).")
     parser.add_argument("--no-retry-forever", dest="retry_forever", action="store_false",
                         help="Stop rather than recover from navigation failures.")
     parser.add_argument("--no-auto-deploy", dest="auto_deploy", action="store_false",
@@ -619,7 +627,7 @@ def add_parser(subparsers) -> None:
     parser.add_argument("--joint-only", action="store_true", help="Levy: wait for joint rallies; no solo attacks.")
     parser.add_argument("--no-auto-refill", action="store_true", help="Levy: stop rather than use an AP potion.")
     parser.add_argument("--auto-recall", action="store_true",
-                        help="Levy: recall ship 1 on missing targets; wait when out of recalls (2 per 20 min).")
+                        help="Levy: recall ship 1 on a no-target notice or 3 consecutive search timeouts (2 per 20 min).")
     parser.add_argument("--level", type=int, help="Tribute level (default: 3); levy ships must be level 30.")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH)
     stop_mode = parser.add_mutually_exclusive_group()
@@ -647,13 +655,17 @@ def command(args: argparse.Namespace) -> int:
         args.tribute_cycle_parser.error("Event options require --levy.")
     if args.levy and args.tribute_jump:
         args.tribute_cycle_parser.error("--tribute-jump is for Tribute only.")
+    if args.lead_retry_minutes is not None and not args.lead_per_hour:
+        args.tribute_cycle_parser.error("--lead-retry-minutes requires --levy and --lead-per-hour.")
     if args.joint_only and (args.lead_per_hour or args.no_joint):
         args.tribute_cycle_parser.error("--joint-only cannot be combined with leading or disabling joint rallies.")
     if args.levy and args.level not in (None, 30):
         args.tribute_cycle_parser.error("The levy event only supports level 30.")
     try:
         levy = (LevyOptions(not (args.joint_only or args.no_solo), not args.no_joint,
-                            not args.no_auto_refill, args.auto_recall, args.lead_per_hour)
+                            not args.no_auto_refill, args.auto_recall, args.lead_per_hour,
+                            lead_retry_minutes=(DEFAULT_LEAD_RETRY_MINUTES if args.lead_retry_minutes is None
+                                                else args.lead_retry_minutes))
                 if args.levy else None)
         level = args.level if args.level is not None else (30 if levy else 3)
         cfg = CycleOptions(args.captain, level, args.batch_size, args.hours, args.result_timeout,

@@ -109,6 +109,9 @@ class EventActions:
     def jump(self, level: int, target: Point, *, tribute: bool = False, timeout: int = 480) -> bool:
         """Called only on the explicit same-system error, never just for a slow departure."""
         loop = self.loop
+        if self.stopping() or loop.clock() < self.next_jump:
+            return False
+        self.emit("jump_required")
         setup = lambda f: EventView(f).lead_setup() if not tribute else f.setup_rally() is not None
         if setup(loop.io.frame()):
             loop.step("退出已识别的集结设置", lambda f: (460, 470) if setup(f) else None,
@@ -120,7 +123,8 @@ class EventActions:
         def nearby(f: Frame) -> Point | None:
             return EventView(f).empty_space(level, tribute=tribute, anchor_hint=target)
 
-        if not loop.step("目标旁空白太空", nearby, timeout=4, stabilize=True, before_click=lambda: not self.stopping()):
+        if not loop.step("目标旁空白太空", nearby, timeout=4, stabilize=True, sample_interval=0.06,
+                         before_click=lambda: not self.stopping()):
             return False
         if not loop.step("星系中没有舰队和白色跃迁", lambda f: EventView(f).jump(), timeout=5,
                          stabilize=True, before_click=lambda: not self.stopping()):
@@ -137,8 +141,9 @@ class EventActions:
             if self.stopping():
                 return False
             ship = EventView(f).first()
-            if ship and ship.selected and ship.deployed:
+            if not moving and ship and ship.selected and ship.deployed:
                 moving = True
+                self.emit("jump_departed")
             if not (moving and ship and ship.selected and ship.idle):
                 idle_at = None
             elif idle_at is None:

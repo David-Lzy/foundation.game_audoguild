@@ -81,12 +81,19 @@ def test_only_full_stable_right_edge_and_verified_price():
     assert EventView(Scene().star_map().add("jump", 1260, 609)).jump() is None
 
 
-@pytest.mark.parametrize("jump", ["no", "before", "after"])
+@pytest.mark.parametrize("jump", ["no", "before", "after", "delayed"])
 def test_full_lead_replay_with_or_without_wrong_system(jump):
     steps = []
     if jump != "no":
         if jump == "after":
             steps.append(((755, 858), setup(wrong=True)))
+        if jump == "delayed":
+            # Actual button-down animation: title and slot remain visible,
+            # then the button returns before the rejection text fades in.
+            pressed = setup()
+            pressed.bgr[832:890, 710:810] = 0
+            assert not EventView(pressed).lead_setup()
+            steps.extend([((755, 858), pressed), ("idle", setup()), ("idle", setup(wrong=True))])
         orbit = Scene().star_map().add("lead_badge", 932, 447)
         orbit.lines[(932, 528, 995, 562)] = "120"
         steps.extend([((460, 470), orbit), ((1279, 670), jump_page()),
@@ -111,7 +118,11 @@ def test_full_lead_replay_with_or_without_wrong_system(jump):
     assert not game.steps and (result.led, result.joint, result.solo, result.ap) == (1, 0, 0, 50)
     assert game.events.count("jump_arrived") == int(jump != "no")
     assert game.events.count("round_submitted") == len(game.runner.lead_times) == 1
-    assert game.clicks.count((755, 858)) == (2 if jump == "after" else 1)
+    assert "lead_cooldown" not in game.events
+    assert game.clicks.count((755, 858)) == (2 if jump in ("after", "delayed") else 1)
+    travel = [e for e in game.events if e.startswith("jump_") or e == "round_submitted"]
+    expected = [] if jump == "no" else ["jump_required", "jump_sent", "jump_departed", "jump_arrived"]
+    assert travel == expected + ["round_submitted"]
 
 
 def test_lead_tracks_slow_drift_but_rejects_fast_pan(monkeypatch):
@@ -132,6 +143,22 @@ def test_lead_tracks_slow_drift_but_rejects_fast_pan(monkeypatch):
     assert game.runner._lead_once(140)
     assert game.clicks == [(962, 718), (755, 858)]
     assert len(game.runner.lead_times) == 1
+
+
+def test_camera_moves_after_red_navigation_rechecks_card_not_gold():
+    game = Replay(card(), ((960, 718), card()), ((960, 718), setup()),
+                  ((755, 858), Scene().star_map(busy=True)), levy=LevyOptions(lead_per_hour=1))
+    assert game.runner._lead_once(120)
+    assert not game.steps and game.clicks == [(960, 718), (960, 718), (755, 858)]
+    assert len(game.runner.lead_times) == 1
+
+
+@pytest.mark.parametrize("next_view", [Scene, lambda: card(level=170), lambda: card(cost=50)])
+def test_red_navigation_does_not_retry_on_an_unknown_or_changed_target(next_view):
+    game = Replay(card(), ((960, 718), next_view()), levy=LevyOptions(lead_per_hour=1))
+    with pytest.raises(ObservationTimeout):
+        game.runner._lead_once(120)
+    assert game.clicks == [(960, 718)] and not game.runner.lead_times
 
 
 def test_lead_hourly_budget_expires_in_rolling_order_and_does_not_block_solo():
@@ -156,6 +183,73 @@ def test_star_before_active_lead():
                   ((755, 861), Scene().star_map(busy=True)), returned(),
                   levy=LevyOptions(lead_per_hour=3), points=(97, 67, 67))
     assert game.runner.run().joint == 1 and "lead_search" not in game.events
+
+
+def test_failed_lead_solos_during_custom_cooldown_then_attempts_a_fresh_lead():
+    home = Scene().star_map().add("events", 1854, 179)
+    lead = [((1879, 204), listing(end=True)), ((1216, 514), card()), ((960, 718), setup()),
+            ((755, 858), Scene().star_map(busy=True)), ("idle", home)]
+    game = Replay(home, *lead, ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), ("idle", home), *lead,
+                  levy=LevyOptions(lead_per_hour=2, lead_retry_minutes=2), total_rallies=2,
+                  points=(110, 111, 111, 101, 71, 71))
+    game.drag = lambda *_: None  # The list is already at its right edge.
+    runner = game.runner
+
+    def advance_after_solo(event, **fields):
+        game.emit(event, **fields)
+        if event == "lead_cooldown":
+            assert fields["minutes"] == 2 and runner.retry_lead == game.now + 120
+        if event == "round_confirmed" and fields["completion"] == "levy_solo":
+            assert game.now < runner.retry_lead
+            game.now = runner.retry_lead - 0.01
+            assert not runner._lead_due()
+            game.now = runner.retry_lead
+            assert runner._lead_due()
+
+    runner.emit = advance_after_solo
+    result = runner.run()
+    assert (result.led, result.solo, result.rallies) == (1, 1, 2)
+    assert [r["activity"] for r in game.records if r["event"] == "round_submitted"] == ["lead", "solo", "lead"]
+    assert game.events.count("round_no_charge") == game.events.count("lead_cooldown") == 1
+    assert game.clicks.count((1879, 204)) == game.clicks.count((755, 858)) == 2 and not game.steps
+
+
+def test_default_lead_cooldown_preserves_stars_and_hourly_limit_after_no_charge():
+    # First ship returned with 40 -> 41 -> 41 AP in the live cancellation.
+    game = Replay(Scene().star_map(busy=True), ("idle", Scene().star_map(star=True)),
+                  ((1876, 591), Scene().war()), ((1219, 333), Scene().dispatch()),
+                  ((755, 861), Scene().star_map(busy=True)), returned(),
+                  points=(41, 41, 41, 11, 11), levy=LevyOptions(lead_per_hour=1))
+    runner = game.runner
+    runner.ap = 40
+    runner.lead_times.append(0)
+    runner._settle("lead")
+    assert runner.retry_lead == game.now + 1800 and runner.led == 0
+    assert game.records[-1] == dict(event="lead_cooldown", minutes=30, solo=True, priority=True)
+    due = runner.retry_lead
+    assert runner.run(resume=True).joint == 1 and runner.retry_lead == due
+    assert list(runner.lead_times) == [0]  # A real submission still uses a rolling hourly slot.
+    assert game.now < due and "lead_search" not in game.events and not game.steps
+
+
+def test_lead_only_during_cooldown_honors_deadline_without_enabling_solo():
+    game = Replay(Scene().star_map(busy=True), returned(), points=(100, 100, 100, 100),
+                  hours=0.002, total_rallies=None, strict_count=False,
+                  levy=LevyOptions(lead_per_hour=3, solo=False, priority=False))
+    game.runner.ap = 100
+    game.runner._settle("lead")
+    result = game.runner.run(resume=True)
+    assert result.reason == "time_limit" and result.rallies == 0
+    assert game.now < 10 and not game.clicks and game.events.count("lead_cooldown") == 1
+
+
+@pytest.mark.parametrize("points, outcome", [((100, 70), "round_confirmed"), ((100, 81, 81), "round_ap_resynced")])
+def test_late_lead_debit_or_ap_discrepancy_is_not_a_verified_cancellation(points, outcome):
+    game = Replay(Scene().star_map(busy=True), returned(), points=points, levy=LevyOptions(lead_per_hour=3))
+    game.runner.ap = 100
+    game.runner._settle("lead")
+    assert outcome in game.events and "lead_cooldown" not in game.events
 
 
 def test_deploy_only_prompted_first_slot_then_back_and_resume():
@@ -184,6 +278,7 @@ def test_no_active_list_falls_back_to_solo_without_an_order_or_quota_use():
                   levy=LevyOptions(lead_per_hour=1))
     assert game.runner.run().solo == 1
     assert not game.runner.lead_times and game.events.count("lead_unavailable") == 1
+    assert "lead_cooldown" not in game.events and game.runner.retry_lead <= 60 + game.now
     assert game.events.count("round_submitted") == 1 and not game.steps
 
 
@@ -192,7 +287,7 @@ def test_no_jump_on_ambiguous_banner_or_unconfirmed_departure():
                   ((1280, 538), jump_page()), ((1295, 626), Scene().star_map()))
     with pytest.raises(ObservationTimeout):
         game.runner.actions.jump(120, (960, 718), timeout=4)
-    assert game.events == ["jump_sent"] and game.loop.unverified and not game.steps
+    assert game.events == ["jump_required", "jump_sent"] and game.loop.unverified and not game.steps
     assert not EventView(setup()).wrong_system()
 
 
@@ -201,6 +296,21 @@ def retained_lead(ap="298"):
     screen.add("ap_icon", 1830, 22)
     screen.lines[(1848, 19, 1906, 50)] = ap
     return screen
+
+
+def test_open_lead_two_digit_ap_icon_shifted_right():
+    screen = setup().add("ap_icon", 1840, 22)
+    screen.lines[(1848, 19, 1906, 50)] = "38"
+    assert EventView(screen).open_lead_ap() == 38
+
+
+def test_missing_gold_alone_does_not_mean_a_cross_system_rejection():
+    game = Replay(Scene(), ("idle", Scene().star_map(busy=True)))
+    assert not game.loop.rally_rejected_for_system()
+    assert not game.steps and not game.clicks
+    game = Replay(Scene().add("wrong_system", 736, 329))
+    assert not game.loop.rally_rejected_for_system()
+    assert not game.clicks
 
 
 def test_still_open_lead_requires_proof_of_no_debit_and_continues_from_map():
@@ -215,7 +325,8 @@ def test_still_open_lead_requires_proof_of_no_debit_and_continues_from_map():
     r._settle("lead")
     assert r.ap == 298 and r.led == 0 and list(r.lead_times) == [-220]
     assert game.clicks == [(460, 470)] and game.events.count("ap_read") == 3
-    assert game.events.count("round_no_charge") == 1 and r.retry_lead > game.now
+    assert game.events.count("round_no_charge") == game.events.count("lead_cooldown") == 1
+    assert r.retry_lead == game.now + 1800
     assert r.run(resume=True).solo == 1 and not game.steps
     assert game.events.count("round_confirmed") == 1
 
@@ -228,7 +339,7 @@ def test_ambiguous_or_charged_lead_never_clicks(ap, retry):
     with pytest.raises(CycleError) as exc:
         game.runner._settle("lead")
     assert exc.value.code == "levy_not_departed" and not game.clicks
-    assert game.runner.lead_times and "round_no_charge" not in game.events
+    assert game.runner.lead_times and not {"round_no_charge", "lead_cooldown"}.intersection(game.events)
 
 
 @pytest.mark.parametrize("busy,points", [(True, ()), (False, (296, 266))])
@@ -330,14 +441,23 @@ def test_recovery_never_replays_unsafe_or_disabled_actions(state):
 
 
 def test_lead_only_cli_and_defaults(capsys):
-    cfg = CycleOptions("", levy=LevyOptions(solo=False, priority=False, lead_per_hour=4),
+    cfg = CycleOptions("", levy=LevyOptions(solo=False, priority=False, lead_per_hour=4, lead_retry_minutes=17),
                        retry_forever=False, auto_deploy=False)
     assert cli(*cfg.arguments()) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["lead_per_hour"] == 4 and not any(plan[x] for x in ("solo", "priority", "auto_deploy", "retry_forever"))
+    assert plan["lead_retry_minutes"] == 17
     assert cli("--levy") == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["lead_per_hour"] == 0 and plan["auto_deploy"] and plan["retry_forever"]
+    assert plan["lead_retry_minutes"] == 30
     for invalid in (-1, 61, True):
         with pytest.raises(CycleError):
             LevyOptions(lead_per_hour=invalid)
+    for invalid in (0, -1, 1441, True, 1.5):
+        with pytest.raises(CycleError, match="invalid_lead_retry_minutes"):
+            LevyOptions(lead_per_hour=1, lead_retry_minutes=invalid)
+    for flags in (("--captain", "Test", "--lead-retry-minutes", "15"), ("--levy", "--lead-retry-minutes", "15"),
+                  ("--levy", "--lead-per-hour", "2", "--lead-retry-minutes", "0")):
+        with pytest.raises(SystemExit, match="2"):
+            cli(*flags)

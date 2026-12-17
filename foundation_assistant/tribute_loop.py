@@ -299,6 +299,21 @@ class TributeLoop:
             self.io.pause(0.65)
         raise UnstableControl(f"未能稳定调到 {desired} 级，已停止。")
 
+    def rally_rejected_for_system(self) -> bool:
+        """A pressed gold button can vanish for a frame *before* the rejection toast."""
+        from .event_vision import EventView
+
+        deadline = self.clock() + 2.5
+        while True:
+            view = EventView(self.io.frame())
+            if view.lead_setup() and view.wrong_system():
+                return True
+            # Do not miss a real departure by sleeping on an already visible
+            # map. A missing button on its own is not a transition to the map.
+            if view.map or self.clock() >= deadline:
+                return False
+            self.io.pause(0.10)
+
     def start(self, level: int, *, preview: bool, check_jump: bool = False) -> float | None:
         if self.io.frame().search_header() is None:
             self.step("地图放大镜", Frame.map_search)
@@ -338,13 +353,8 @@ class TributeLoop:
             self.step("首舰黄色集结 30 体力", checked_button, stabilize=True, timeout=5)
             self.unverified = True
             sent = self.clock()
-            while self.clock() - sent < 2.5:
-                view = EventView(self.io.frame())
-                if not view.lead_setup():
-                    break
-                if view.wrong_system():
-                    raise WrongSystem(location)
-                self.io.pause(0.12)
+            if self.rally_rejected_for_system():
+                raise WrongSystem(location)
             return sent
         self.step("舰队评分页的黄色集结（30 体力）", Frame.setup_rally)
         return self.clock()

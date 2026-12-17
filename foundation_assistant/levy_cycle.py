@@ -10,12 +10,13 @@ from .event_actions import EventActions
 from .event_vision import EventView
 from .levy_vision import JOINT_AP, SOLO_AP, LevyView
 from .tribute_cycle import CAPACITY, CycleError, CycleOptions, CycleSummary, Event, repair_event
-from .tribute_loop import InputNotSent, ObservationTimeout, TributeLoop
+from .tribute_loop import InputNotSent, ObservationTimeout, TributeLoop, UnstableControl
 from .tribute_loop_vision import Frame, Point
 
 
 RECALL_WINDOW = 20 * 60
 RECALL_RECHECK = 60
+RECALL_AFTER_TIMEOUTS = 3
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class LevyRunner:
         self.emit, self.finish_requested = emit, finish_requested
         self.started = self.retry_star = self.retry_solo = self.ap_checked = 0.0
         self.search_misses = 0
+        self.target_timeouts = 0
         self.unreachable: list[float] = []
         self.star_absent: float | None = None
         self.ap = self.solo = self.joint = self.repairs = self.refills = self.recalls = self.cleanup = 0
@@ -314,20 +316,26 @@ class LevyRunner:
                 if not view.lead_target(level):
                     self.loop.step("抵达后重新定位同等级联合舰队", lambda f:
                                    v.orbit_target(level) if (v := EventView(f)).ready() else None,
-                                   timeout=4, stabilize=True, before_click=self._lead_due)
+                                   timeout=4, stabilize=True, sample_interval=0.06, before_click=self._lead_due)
             def target(f: Frame) -> Point | None:
                 v = EventView(f)
                 if self._star_due(v):
                     raise _PriorityChanged
                 return v.lead_target(level) if v.ready() else None
 
-            card = self.loop.wait("联合征缴舰队等级和红色集结 30", target, 9)
-            # Like the solo card, this button follows a moving target. Sample
-            # closer together without relaxing the two-frame position check.
-            if not self.loop.step("主动集结目标", target, timeout=5, stabilize=True, sample_interval=0.06,
-                                  before_click=self._lead_due):
-                return False
-            self.loop.wait("主动集结选船页", lambda f: EventView(f).lead_setup() or None, 7)
+            # During camera travel the card can move again even after two
+            # matching frames. Only the red, non-submitting step is repeatable.
+            for navigation in range(2):
+                card = self.loop.wait("联合征缴舰队等级和红色集结 30", target, 9)
+                if not self.loop.step("主动集结目标", target, timeout=5, stabilize=True, sample_interval=0.06,
+                                      before_click=self._lead_due):
+                    return False
+                try:
+                    self.loop.wait("主动集结选船页", lambda f: EventView(f).lead_setup() or None, 5)
+                    break
+                except ObservationTimeout:
+                    if navigation or not target(self.io.frame()):
+                        raise
             if not self._select_dispatch(recall=False, lead=True):
                 return False
             reserved = False
@@ -343,20 +351,15 @@ class LevyRunner:
                 self.lead_times.append(self.clock())
                 reserved = True
                 self.loop.unverified = True
-                deadline = self.clock() + 2.5
-                while True:
-                    view = EventView(self.io.frame())
-                    if view.lead_setup() and view.wrong_system():
-                        # Explicit rejection, not an unknown payment. Keep
-                        # the reservation until AP has also been checked.
-                        self.loop.unverified = False
-                        self.ap_checked = -math.inf
-                        break
-                    if not view.lead_setup() or self.clock() >= deadline:
-                        return True
-                    self.io.pause(0.12)
+                if not self.loop.rally_rejected_for_system():
+                    return True
+                # Explicit rejection, not an unknown payment. Keep the
+                # reservation until AP has also been checked.
+                self.loop.unverified = False
+                self.ap_checked = -math.inf
             if attempt or not self.actions.jump(level, card, timeout=self.options.result_timeout):
                 return False
+            self.target_timeouts = 0  # Searches in the previous system no longer apply.
             # A toast can be returned only after pressing the gold button.
             # Recheck AP as well before releasing a rejected reservation.
             before = self.ap
@@ -417,13 +420,53 @@ class LevyRunner:
             self._ready()
             self._retry_search("missing")
 
-    def _recall(self) -> None:
-        if (not self.cfg.auto_recall or self.finishing or self._reason()
-                or self.clock() < max(self.recall_ready_at, self.same_search_until)):
-            self._retry_search("missing")
+    def _can_recall(self) -> bool:
+        return (self.cfg.auto_recall and not self.finishing and not self._reason() and not self.loop.unverified
+                and self.clock() >= max(self.recall_ready_at, self.same_search_until))
+
+    def _target_timeout(self, count: int) -> None:
+        """Only completed gold searches on a verified, empty map can trigger recall."""
+        if self._can_recall():
+            view = LevyView(self.io.frame())
+            if self._star_due(view):
+                self.emit("levy_preempt")
+                return
+            if view.ready() and view.gold() and not view.vessel_title:
+                if count >= RECALL_AFTER_TIMEOUTS:
+                    self._recall(timeouts=count)
+                    return
+                self.target_timeouts = count
+        self._retry_search("target")
+
+    def _recall(self, *, timeouts: int = 0) -> None:
+        if not self._can_recall():
+            self._retry_search("target" if timeouts else "missing")
             return
-        self.emit("levy_returning")
-        self.loop.step("星云", lambda f: LevyView(f).nebula())
+
+        def nebula(f: Frame) -> Point | None:
+            view = LevyView(f)
+            if self._star_due(view):
+                raise _PriorityChanged
+            if timeouts and (not view.gold() or view.vessel_title):
+                # A late card invalidates the entire streak, even if it moves
+                # away again while we are checking the nebula button.
+                raise UnstableControl("召回前搜索画面已变化，重新搜寻。")
+            return view.nebula()
+
+        self.target_timeouts = 0
+        if timeouts:
+            self.emit("levy_timeout_recall", timeouts=timeouts)
+        else:
+            self.emit("levy_returning")
+        try:
+            if not self.loop.step("星云", nebula, before_click=self._can_recall, timeout=4):
+                return
+        except _PriorityChanged:
+            self.emit("levy_preempt")
+            return
+        except (ObservationTimeout, InputNotSent, UnstableControl):
+            self._retry_search("nebula")
+            return
         self.loop.step("星图蓝色驻地（不是母港）", lambda f: LevyView(f).station(), stabilize=True)
         # A pan invalidates every point, including the blue locator. Reacquire
         # the menu or the planet, never derive a recall click from drag distance.
@@ -495,9 +538,20 @@ class LevyRunner:
         self.search_misses += 1
         delay = min(12, 2 ** min(self.search_misses, 4))
         self.retry_solo = self.clock() + delay
-        self.emit("levy_search_retry", reason=reason, delay=delay, misses=self.search_misses)
+        extra = {}
+        if self.target_timeouts:
+            extra.update(timeouts=self.target_timeouts, threshold=RECALL_AFTER_TIMEOUTS)
+        elif self.cfg.auto_recall and reason in ("missing", "target"):
+            remaining = max(self.recall_ready_at, self.same_search_until) - self.clock()
+            if remaining > 0:
+                extra["recall_wait"] = math.ceil(remaining)
+        self.emit("levy_search_retry", reason=reason, delay=delay, misses=self.search_misses, **extra)
 
     def _solo(self) -> None:
+        # An interruption, a failed icon click or even a partial card breaks
+        # consecutiveness. Only a clean target timeout carries the count on.
+        previous_timeouts, self.target_timeouts = self.target_timeouts, 0
+        saw_card = False
         clear_frames = 0
 
         def guard(f: Frame) -> LevyView:
@@ -507,9 +561,12 @@ class LevyRunner:
             return v
 
         def opened(f: Frame) -> str | None:
+            nonlocal saw_card
             v = guard(f)
             if v.attack():
                 return "target"
+            if self.cfg.auto_recall and v.map and v.vessel_title:
+                saw_card = True
             if v.missing_target():
                 return "missing"
             return None
@@ -547,10 +604,14 @@ class LevyRunner:
         except _PriorityChanged:
             self.emit("levy_preempt")
             return
-        except (ObservationTimeout, InputNotSent):
-            self._retry_search(phase)
-            return
-        if result == "refill":
+        except (ObservationTimeout, InputNotSent) as exc:
+            if phase != "target" or saw_card or not isinstance(exc, ObservationTimeout):
+                self._retry_search(phase)
+                return
+            result = "timeout"
+        if result == "timeout":
+            self._target_timeout(previous_timeouts + 1)
+        elif result == "refill":
             self._refill(SOLO_AP)
         elif result == "missing":
             self._recall()
@@ -671,6 +732,7 @@ class LevyRunner:
         return previous
 
     def _settle(self, kind: str, *, wrench_clear: bool = False) -> None:
+        self.target_timeouts = 0
         start = self.clock()
         self.emit("round_submitted", activity=kind, flagship=1, ap_before=self.ap)
         departed = False
@@ -757,15 +819,23 @@ class LevyRunner:
             if outcome == "round_ap_resynced":
                 self.resynced += 1
             self.emit(outcome, activity=kind, ap_before=before, ap=self.ap, cost=cost, resynced=self.resynced)
+            if kind == "lead" and outcome == "round_no_charge":
+                # Gate only new leads, not the whole runner. Set this before
+                # repair so recovery on the map cannot bypass the cooldown.
+                minutes = self.cfg.lead_retry_minutes
+                self.retry_lead = self.clock() + minutes * 60
+                self.emit("lead_cooldown", minutes=minutes, solo=self.cfg.solo, priority=self.cfg.priority)
+            elif kind == "lead":
+                # A shared AP discrepancy isn't proof that the rally failed.
+                self.retry_lead = self.clock() + 60
             if not idle_miss:
                 self._repair_returned()
             if self.finishing and self.ap >= CAPACITY:
                 raise CycleError("cleanup_limit")
-            self.retry_solo = self.clock() + 3
+            if kind != "lead":
+                self.retry_solo = self.clock() + 3
             if kind == "joint":
                 self.retry_star = self.clock() + 8
-            if kind == "lead":
-                self.retry_lead = self.clock() + 60
             return
         if kind == "joint":
             self.joint += 1

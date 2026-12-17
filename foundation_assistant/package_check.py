@@ -66,9 +66,15 @@ def _check() -> dict:
             raise RuntimeError("Unexpected activity defaults.")
         ui.lead_enabled.set(True)
         ui.lead_limit.set("3")
+        default_lead_retry = ui._settings().levy.lead_retry_minutes
+        if default_lead_retry != 30 or ui.lead_retry_spin.instate(["disabled"]):
+            raise RuntimeError("Expected a 30-minute cooldown for unsuccessful rallies.")
+        ui.lead_retry_minutes.set("15")
         event = ui._settings()
         if event.levy.lead_per_hour != 3 or "--lead-per-hour" not in event.arguments():
             raise RuntimeError("Rally limit did not reach the levy worker.")
+        if event.levy.lead_retry_minutes != 15 or "--lead-retry-minutes" not in event.arguments():
+            raise RuntimeError("Rally cooldown did not reach the levy worker.")
     finally:
         root.destroy()
 
@@ -116,7 +122,7 @@ def _check() -> dict:
 
     return {"languages": choices, "default_language": default_language, "templates": len(templates),
             "hunt_retry_default_minutes": default_hunt_retry, "levy_templates": len(event_templates),
-            "levy_plan_exit": levy_worker.returncode,
+            "levy_plan_exit": levy_worker.returncode, "lead_retry_default_minutes": default_lead_retry,
             "ocr": recognized, "worker_plan_exit": worker.returncode, "artifacts_dir": str(ARTIFACTS_DIR)}
 
 
