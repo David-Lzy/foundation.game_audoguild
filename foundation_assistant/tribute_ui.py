@@ -72,6 +72,8 @@ TEXT = {
     "levy_departed": ("已看到首舰出发，等待空闲。", "First ship deployed; waiting for idle."),
     "levy_verify_short_return": ("未捕捉到单打出发标记，但首舰空闲并出现新扳手，复核两次体力。",
                                  "Missed the solo departure badge. Ship 1 is idle with a new wrench; checking AP twice."),
+    "levy_verify_idle_miss": ("单打未见首舰出发或新扳手，正在复核空闲状态及三次体力，不重发。",
+                              "No solo departure or new wrench. Rechecking idle status and AP three times without resubmitting."),
     "levy_check_charge": ("首舰已返回，体力 {ap_before} → {ap}，预计消耗 {cost}。{delay} 秒后复核。", "Ship 1 returned. AP {ap_before} → {ap}, expected cost {cost}. Rechecking in {delay}s."),
     "round_no_charge": ("已复核首舰空闲且体力未扣（{ap}），本次不计数，重新搜寻。", "Confirmed idle with no AP spent ({ap}). Not counted; searching again."),
     "round_ap_resynced": ("首舰空闲，体力已稳定在 {ap}。本轮消耗不符，不计次，按最新体力继续。", "Ship 1 idle. AP stabilized at {ap}. Unexpected cost; continuing without counting this sortie."),

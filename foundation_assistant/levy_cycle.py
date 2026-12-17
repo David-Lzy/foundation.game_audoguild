@@ -460,10 +460,40 @@ class LevyRunner:
             delay = min(12, delay * 2)
         raise CycleError("levy_ap_mismatch", f"AP: {self.ap} → {after} (cost {cost})")
 
+    def _verify_idle_miss(self) -> int:
+        """No departure or wrench: only prove *no charge*, never a success."""
+        before_time = self.ap_checked
+        previous = self.ap
+        self.emit("levy_verify_idle_miss")
+
+        def check_map() -> None:
+            frame = self.io.frame()
+            view = LevyView(frame)
+            repair = frame.repair_view()
+            if not (view.ready() and view.gold() and repair and repair.button is None):
+                raise CycleError("levy_not_departed")
+
+        # Sample the idle ship between reads, not just once after waiting.
+        # A delayed debit, departure or new wrench invalidates this path.
+        for attempt in range(3):
+            if attempt:
+                for _ in range(6):
+                    self.io.pause(0.5)
+                    check_map()
+            check_map()
+            after = self._points()
+            check_map()
+            recovered = math.ceil((self.ap_checked - before_time) / 180)
+            if not previous <= after <= self.ap + recovered:
+                raise CycleError("levy_not_departed", f"AP: {self.ap} → {previous} → {after}")
+            previous = after
+        return previous
+
     def _settle(self, kind: str, *, wrench_clear: bool = False) -> None:
         start = self.clock()
         self.emit("round_submitted", activity=kind, flagship=1, ap_before=self.ap)
         departed = False
+        idle_miss = False
         idle_since = None
         deadline = start + self.options.result_timeout
         while self.clock() < deadline:
@@ -490,20 +520,27 @@ class LevyRunner:
             else:
                 idle_since = None
             if not departed and elapsed >= 16 and not fresh:
+                if kind == "solo" and wrench_clear and ship and ship.selected and ship.idle:
+                    idle_miss = True
+                    break
                 raise CycleError("levy_not_departed")
             self.io.pause(0.1 if not departed and elapsed < 3 else 0.4)
         else:
             raise CycleError("levy_unsettled")
         cost = JOINT_AP if kind == "joint" else SOLO_AP
         before = self.ap
-        if not departed:
-            self.emit("levy_verify_short_return")
-        self.ap, outcome = self._check_charge(cost, short_return=not departed)
+        if idle_miss:
+            self.ap, outcome = self._verify_idle_miss(), "round_no_charge"
+        else:
+            if not departed:
+                self.emit("levy_verify_short_return")
+            self.ap, outcome = self._check_charge(cost, short_return=not departed)
         if outcome != "round_confirmed":
             if outcome == "round_ap_resynced":
                 self.resynced += 1
             self.emit(outcome, activity=kind, ap_before=before, ap=self.ap, cost=cost, resynced=self.resynced)
-            self._repair_returned()
+            if not idle_miss:
+                self._repair_returned()
             if self.finishing and self.ap >= CAPACITY:
                 raise CycleError("cleanup_limit")
             self.retry_solo = self.clock() + 3

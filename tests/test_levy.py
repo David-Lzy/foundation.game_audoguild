@@ -519,6 +519,49 @@ def test_no_retry_outside_verified_map_or_after_post_submit_timeout(monkeypatch)
     assert "levy_search_retry" not in game.events and game.clicks.count((1124, 713)) == 1
 
 
+@pytest.mark.parametrize("reads", [(157, 157, 157), (157, 158, 158)])
+def test_idle_solo_without_debit_rechecks_three_times_then_prioritizes_new_star(reads):
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(star=True)),
+                  ((1876, 591), Scene().war(fighting=True)), ((1219, 333), Scene().dispatch()),
+                  ((755, 861), Scene().star_map(busy=True)), returned(),
+                  points=(157, *reads, reads[-1]-30, reads[-1]-30), repair_after_rally=True)
+    result = game.runner.run()
+    assert result.solo == 0 and result.joint == 1 and result.repairs == 0 and not game.steps
+    assert game.events.count("round_no_charge") == game.events.count("levy_verify_idle_miss") == 1
+    assert game.events[:game.events.index("round_no_charge")].count("ap_read") == 4
+    assert game.events.count("round_submitted") == 2 and game.events.count("round_confirmed") == 1
+    assert game.clicks.count((1124, 713)) == 1 and game.now >= 22
+
+
+@pytest.mark.parametrize("change", ["debit", "excess", "late_departure", "wrench", "disconnect", "finish"])
+def test_idle_miss_never_replays_on_changed_evidence_or_stop(change):
+    reads = {"debit": (157, 157, 147), "excess": (157, 159, 159)}.get(change, (157, 157, 157))
+    game = Replay(Scene().star_map(), ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map()), points=(157, *reads, 157))
+
+    def change_after_read(key, **data):
+        game.emit(key, **data)
+        if key == "ap_read" and game.events.count("ap_read") == 2:
+            if change == "late_departure":
+                game.current = Scene().star_map(busy=True)
+            if change == "wrench":
+                game.current = Scene().star_map().add("map_quick_repair", 122, 304, "tribute_loop")
+            if change == "disconnect":
+                game.current = GameDisconnected("offline")
+            if change == "finish":
+                game.finish = True
+
+    game.runner.emit = change_after_read
+    if change == "finish":
+        assert game.runner.run().reason == "requested" and game.events.count("round_no_charge") == 1
+    else:
+        with pytest.raises(GameDisconnected if change == "disconnect" else CycleError):
+            game.runner.run()
+        assert "round_no_charge" not in game.events
+    assert len(game.clicks) == 2 and "round_confirmed" not in game.events
+
+
 def test_unverified_order_or_disconnect_does_not_resubmit():
     for after, error in [(Scene().star_map(), CycleError), (GameDisconnected("offline"), GameDisconnected)]:
         game = Replay(Scene().star_map(),
