@@ -51,6 +51,16 @@ class ObservationTimeout(Stop):
     """A verified UI control or state did not appear before its deadline."""
 
 
+class UnstableControl(Stop):
+    """The second observation disagreed; no mouse-down was sent."""
+
+
+class WrongSystem(Stop):
+    def __init__(self, point: Point):
+        self.point = point
+        super().__init__("首舰与目标不在同一星系，未确认集结成功。")
+
+
 class _RepairChanged(Exception):
     """The original wrench is no longer safe to click again."""
 
@@ -198,6 +208,9 @@ class TributeLoop:
         self.io = io
         self.clock = clock
         self.log = log
+        # Some actions require verification before a failed navigation may
+        # restart. Set only AFTER a successful click, never on a missed input.
+        self.unverified = False
 
     def wait(self, label: str, check: Callable[[Frame], T | None], timeout: float = 10, *,
              interval: float = 0.35) -> T:
@@ -231,7 +244,7 @@ class TributeLoop:
                 point = self.wait(label, check, timeout)
                 latest = check(self.io.frame())
                 if latest is None or math.dist(point, latest) > 10:
-                    raise Stop(f"「{label}」画面不稳定，已停止。")
+                    raise UnstableControl(f"「{label}」画面不稳定，已停止。")
             if before_click is not None and not before_click():
                 return False
             try:
@@ -276,7 +289,7 @@ class TributeLoop:
             except RetryBeforeInput:
                 input_retries += 1
                 if input_retries >= 3:
-                    raise Stop("等级拖动前连续受到输入或焦点干扰，未开始拖动。") from None
+                    raise InputNotSent("等级拖动前连续受到输入或焦点干扰，未开始拖动。") from None
                 self.log("还未拖动，重新读取游戏等级。")
                 previous, unchanged = None, 0
                 self.io.pause(0.55)
@@ -284,9 +297,9 @@ class TributeLoop:
             input_retries = 0
             previous = current
             self.io.pause(0.65)
-        raise Stop(f"未能稳定调到 {desired} 级，已停止。")
+        raise UnstableControl(f"未能稳定调到 {desired} 级，已停止。")
 
-    def start(self, level: int, *, preview: bool) -> float | None:
+    def start(self, level: int, *, preview: bool, check_jump: bool = False) -> float | None:
         if self.io.frame().search_header() is None:
             self.step("地图放大镜", Frame.map_search)
         self.wait("搜寻与贡品船选项", Frame.search_tab)
@@ -294,7 +307,12 @@ class TributeLoop:
             self.step("贡品船选项", Frame.search_tab)
         self.set_level(level)
         self.step("已核对等级的黄色搜寻按钮", lambda frame: frame.search_button(level))
-        target = lambda frame: frame.target_rally(level) if frame.search_header() is None else None
+        location = None
+
+        def target(frame: Frame) -> Point | None:
+            nonlocal location
+            location = frame.target_rally(level) if frame.search_header() is None else None
+            return location
         if preview:
             self.wait(f"{level} 级贡品船与红色集结", target, 24)
             self.log("预览已到目标卡片，没点红色/黄色集结，也没消耗体力。")
@@ -308,6 +326,26 @@ class TributeLoop:
                 raise RallyTargetNotFound(f"搜寻后未确认到 {level} 级红色集结，仍在星图，未提交。") from None
             raise
         self.wait_for_rally_setup()
+        if check_jump and location:
+            from .event_vision import EventView
+
+            def checked_button(frame: Frame) -> Point | None:
+                view = EventView(frame)
+                if view.lead_setup() and view.wrong_system():
+                    raise WrongSystem(location)
+                return view.lead_confirm()
+
+            self.step("首舰黄色集结 30 体力", checked_button, stabilize=True, timeout=5)
+            self.unverified = True
+            sent = self.clock()
+            while self.clock() - sent < 2.5:
+                view = EventView(self.io.frame())
+                if not view.lead_setup():
+                    break
+                if view.wrong_system():
+                    raise WrongSystem(location)
+                self.io.pause(0.12)
+            return sent
         self.step("舰队评分页的黄色集结（30 体力）", Frame.setup_rally)
         return self.clock()
 
@@ -322,7 +360,7 @@ class TributeLoop:
             if self.clock() >= deadline:
                 if frame.repair_view() is not None:
                     raise RallySetupNotOpened("点了红色集结后仍在星图，没点黄色确认。")
-                raise Stop("未确认舰队评分页，当前画面不明，没点黄色确认。")
+                raise ObservationTimeout("未确认舰队评分页，当前画面不明，没点黄色确认。")
             self.io.pause(min(0.35, max(0, deadline - self.clock())))
 
     def result(self, captain: str, level: int, sent: float, timeout: int) -> None:
@@ -423,7 +461,7 @@ class TributeLoop:
             if self.clock() >= deadline:
                 if view is not None:
                     return False
-                raise Stop("未核对到可操作星图，没点击维修。")
+                raise ObservationTimeout("未核对到可操作星图，没点击维修。")
             self.io.pause(min(0.35, max(0, deadline - self.clock())))
 
         def same_button(frame: Frame) -> Point | None:
@@ -554,6 +592,7 @@ class TributeLoop:
             applied = self.step("第一行左边的 ×数量", lambda frame: self._refill_candidate(frame, total, needed),
                                 before_click=allow_use)
         if applied:
+            self.unverified = True
             self.log("已点一次第一行的 ×数量；核对是否加满，不重复用药。")
 
             def filled(frame: Frame) -> tuple[int, int] | None:
@@ -563,6 +602,7 @@ class TributeLoop:
                 return reading if reading and reading[1] == total and reading[0] >= total else None
 
             new_current, _ = self.wait("体力已加满", filled, 12)
+            self.unverified = False
             self.log(f"已核对行动点：{new_current}/{total}。")
         if self.io.frame().refill():
             self.step("获得更多关闭", lambda frame: pane[1] if (pane := frame.refill()) else None)

@@ -174,19 +174,27 @@ class LevyView:
         ship = self.find("dispatch", (676, 924+dy, 829, 1056+dy), 0.84)
         return ship.center if ship else None
 
-    def selected_dispatch(self, *, recall: bool = False) -> bool:
+    def selected_dispatch(self, *, recall: bool = False) -> bool | None:
+        """False means a visible unselected ship; ambiguous borders are not clickable."""
         if not self.dispatch_ship(recall=recall):
-            return False
+            return None
+
         # Both edges must glow on slot 1 only, never on a neighbouring slot.
-        def outlined(dx: int) -> bool:
+        def edges(dx: int) -> int:
+            count = 0
             for box in ((706, 935, 798, 944), (706, 1033, 798, 1043)):
                 patch = self.f.crop(offset((dx, -67 if recall else 0), box))
                 b, g, r = np.moveaxis(patch, -1, 0)
-                if np.max(((r > 241) & (g > 229) & (b > 160)).mean(axis=1)) < 0.78:
-                    return False
-            return True
+                if np.max(((r > 241) & (g > 229) & (b > 160)).mean(axis=1)) >= 0.78:
+                    count += 1
+            return count
 
-        return outlined(0) and not any(outlined(dx) for dx in (138, 276))
+        first = edges(0)
+        if not first:
+            return False
+        if first != 2 or any(edges(dx) for dx in (138, 276)):
+            return None
+        return True
 
     def join_setup(self) -> bool:
         return bool(self.find("ap_icon", (1730, 5, 1904, 69), 0.82)

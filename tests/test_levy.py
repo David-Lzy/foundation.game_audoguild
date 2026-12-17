@@ -284,6 +284,82 @@ def test_star_preempts_even_an_open_target_and_first_ship_is_reselected():
     assert "levy_preempt" in game.events and (1124, 713) not in game.clicks
 
 
+@pytest.mark.parametrize("loading_frames", [2, 3])
+@pytest.mark.parametrize("recall", [False, True])
+def test_first_ship_auto_selected_during_dispatch_is_not_toggled(monkeypatch, loading_frames, recall):
+    opening = Scene().dispatch(recall=recall, selected=False)
+    ready = Scene().dispatch(recall=recall, timer="01:15")
+    if recall:
+        path = recall_path()[1:-1]  # _recall starts after the gold search reported no target.
+        game = Replay(Scene().star_map(), *path, ((909, 584), opening),
+                      ((753, 792), Scene().star_map()), levy=LevyOptions(auto_recall=True))
+    else:
+        game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war(timer="02:15")),
+                      ((1219, 333), opening), ((755, 861), Scene().star_map(busy=True)),
+                      returned(), points=(80, 50, 50))
+    original = game.frame
+
+    def delayed_outline():
+        nonlocal loading_frames
+        if game.current is opening:
+            if loading_frames == 0:
+                game.current = ready
+            loading_frames -= 1
+        return original()
+
+    monkeypatch.setattr(game, "frame", delayed_outline)
+    if recall:
+        game.runner._recall()
+        assert game.runner.recalls == 1 and game.clicks.count((753, 792)) == 1
+    else:
+        assert game.runner.run().joint == 1 and game.clicks.count((755, 861)) == 1
+    assert (748, 922 if recall else 989) not in game.clicks and not game.steps
+
+
+@pytest.mark.parametrize("state", ["partial", "multiple", "ignored", "expired", "list"])
+def test_unverified_ship_selection_leaves_known_page_and_continues_solo(state):
+    setup = Scene().dispatch()
+    exit_steps = [((460, 470), Scene().star_map())]
+    if state == "multiple":
+        setup.bgr[:, 844:936] = setup.bgr[:, 706:798]
+    elif state == "partial":
+        setup.bgr[1037:1040, 706:798] = 0
+    else:
+        setup = Scene().dispatch(selected=False)
+        if state == "expired":
+            exit_steps = [((748, 989), Scene().star_map())]
+        elif state == "list":
+            exit_steps = [((748, 989), Scene().war()), ((607, 36), Scene().star_map())]
+        else:
+            exit_steps.insert(0, ((748, 989), setup))
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                  ((1219, 333), setup), *exit_steps, ((1879, 673), Scene().star_map().target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned())
+    assert game.runner.run().solo == 1 and not game.steps
+    assert game.events.count("levy_join_unavailable") == game.events.count("round_submitted") == 1
+    assert (755, 861) not in game.clicks
+
+
+@pytest.mark.parametrize("error", [ObservationTimeout, GameDisconnected])
+def test_lost_dispatch_does_not_dismiss_unknown_page_or_replay_order(error):
+    page = Scene() if error is ObservationTimeout else GameDisconnected("offline")
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                  ((1219, 333), Scene().dispatch(selected=False)), ((748, 989), page))
+    with pytest.raises(error):
+        game.runner.run()
+    assert not game.steps and "round_submitted" not in game.events
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_f9_while_join_panel_appears_never_selects_or_submits(selected):
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                  ((1219, 333), Scene().dispatch(selected=selected)), ((460, 470), Scene().star_map()),
+                  points=(80, 80))
+    game.runner.finish_requested = lambda: (1219, 333) in game.clicks
+    assert game.runner.run().reason == "requested" and not game.steps
+    assert "round_submitted" not in game.events
+
+
 def test_too_late_does_not_submit_and_resumes_solo():
     game = Replay(Scene().star_map(star=True),
                   ((1876, 591), Scene().war(timer="01:45")),
@@ -729,7 +805,7 @@ def test_three_rejected_flag_presses_return_to_map_then_join_once(monkeypatch):
     assert game.clicks.count((1876, 591)) == game.events.count("round_submitted") == 1
 
 
-@pytest.mark.parametrize("stage", ["join", "confirm", "attack"])
+@pytest.mark.parametrize("stage", ["join", "ship", "confirm", "attack"])
 def test_rejected_input_drops_the_old_target_and_only_sends_one_new_order(monkeypatch, stage):
     if stage == "attack":
         blocked = (1124, 713)
@@ -740,8 +816,9 @@ def test_rejected_input_drops_the_old_target_and_only_sends_one_new_order(monkey
             blocked = (1219, 333)
             navigation.append(((607, 36), Scene().star_map()))
         else:
-            blocked = (755, 861)
-            navigation.extend([((1219, 333), Scene().dispatch()), ((460, 470), Scene().star_map())])
+            blocked = (748, 989) if stage == "ship" else (755, 861)
+            navigation.extend([((1219, 333), Scene().dispatch(selected=stage != "ship")),
+                               ((460, 470), Scene().star_map())])
     game = Replay(Scene().star_map(star=stage != "attack"), *navigation,
                   ((1879, 673), Scene().star_map().target()),
                   ((1124, 713), Scene().star_map(busy=True)), returned())

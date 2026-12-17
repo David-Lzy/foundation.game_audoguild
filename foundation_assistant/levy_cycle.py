@@ -1,10 +1,13 @@
 """One first-flagship job at a time. Navigation is not a submission."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import math
 from typing import Callable
 
+from .event_actions import EventActions
+from .event_vision import EventView
 from .levy_vision import JOINT_AP, SOLO_AP, LevyView
 from .tribute_cycle import CAPACITY, CycleError, CycleOptions, CycleSummary, Event, repair_event
 from .tribute_loop import InputNotSent, ObservationTimeout, TributeLoop
@@ -19,12 +22,17 @@ RECALL_RECHECK = 60
 class LevySummary(CycleSummary):
     solo: int = 0
     joint: int = 0
+    led: int = 0
     recalls: int = 0
     resynced: int = 0
 
 
 class _PriorityChanged(Exception):
     """A new signal appeared before the red button was pressed."""
+
+
+class _DifferentSystem(Exception):
+    """Explicit same-system notice on a verified rally setup."""
 
 
 class LevyRunner:
@@ -44,11 +52,15 @@ class LevyRunner:
         self.last_recall_at: float | None = None
         self.recall_ready_at = self.same_search_until = 0.0
         self.finishing = ""
+        self.led = 0
+        self.lead_times: deque[float] = deque()
+        self.retry_lead = 0.0
+        self.actions = EventActions(loop, emit, lambda: bool(self.finishing or self._reason()))
 
     def _at_limit(self) -> bool:
         # A possibly charged return is not a success, but must not cause
         # extra spending when the user explicitly chose a hard upper bound.
-        used = self.solo + self.joint + (self.resynced if self.options.strict_count else 0)
+        used = self.solo + self.joint + self.led + (self.resynced if self.options.strict_count else 0)
         return self.options.total_rallies is not None and used >= self.options.total_rallies
 
     def _reason(self) -> str:
@@ -132,18 +144,29 @@ class LevyRunner:
         self.loop.step("收起航行选择", lambda f: (460, 470) if LevyView(f).join_setup() else None)
         self.loop.wait("返回星图", Frame.repair_view)
 
-    def _select_dispatch(self, *, recall: bool) -> None:
-        def valid(v: LevyView) -> bool:
-            return v.recall_setup() if recall else v.join_setup()
+    def _select_dispatch(self, *, recall: bool, lead: bool = False) -> bool:
+        def selection(v: EventView) -> bool | None:
+            valid = v.recall_setup() if recall else v.lead_setup() if lead else v.join_setup()
+            return v.selected_dispatch(recall=recall) if valid else None
 
-        def choose(f: Frame) -> Point | None:
-            v = LevyView(f)
-            return v.dispatch_ship(recall=recall) if valid(v) and not v.selected_dispatch(recall=recall) else None
+        selected = None
 
-        if not LevyView(self.io.frame()).selected_dispatch(recall=recall):
-            self.loop.step("选择第一艘旗舰", choose, timeout=4)
-        self.loop.wait("选船页首舰金框", lambda f: True if (
-            valid(v := LevyView(f)) and v.selected_dispatch(recall=recall)) else None, 5)
+        def locate(f: Frame) -> Point | None:
+            nonlocal selected
+            v = EventView(f)
+            previous, selected = selected, selection(v)
+            # The game can auto-select while the panel slides in. Restart the
+            # position check on a change; a stable gold frame needs no click.
+            if selected is None or selected != previous:
+                return None
+            return v.dispatch_ship(recall=recall)
+
+        clicked = self.loop.step("选择第一艘旗舰", locate, timeout=4, stabilize=True,
+                                 sample_interval=0.15, before_click=lambda: selected is False and not self._reason())
+        if not clicked:
+            return selected is True and not self._reason()
+        self.loop.wait("选船页首舰金框", lambda f: selection(EventView(f)) or None, 5)
+        return not self._reason()
 
     def _try_joint(self) -> bool:
         """True means reevaluate the map, False permits the lower-priority job."""
@@ -212,16 +235,23 @@ class LevyRunner:
             self.emit("levy_battle_join")
         try:
             self.loop.wait("联合集结航行页", lambda f: True if LevyView(f).join_setup() else None, 6)
-        except ObservationTimeout:
+            selected = self._select_dispatch(recall=False)
+        except (ObservationTimeout, InputNotSent):
+            # No rally confirmation has been attempted. Only leave a known
+            # navigation screen; never apply this recovery to a submitted order.
             current = LevyView(self.io.frame())
-            if current.war_back():
+            if current.join_setup():
+                self._close_setup()
+            elif current.war_back():
                 self._back()
             elif not current.ready():
                 raise
             self.emit("levy_join_unavailable")
             self.retry_star = self.clock() + 6
             return False
-        self._select_dispatch(recall=False)
+        if not selected:
+            self._close_setup()
+            return True
         latest_departure = None
         if expires is not None:
             travel = self.loop.wait("首舰航行时间", lambda f: LevyView(f).sail_seconds(), 4)
@@ -246,6 +276,121 @@ class LevyRunner:
             self._close_setup()
             return True
         self._settle("joint")
+        return True
+
+    def _lead_due(self) -> bool:
+        if not self.cfg.lead_per_hour or self.finishing or self._reason():
+            return False
+        now = self.clock()
+        while self.lead_times and now - self.lead_times[0] >= 3600:
+            self.lead_times.popleft()
+        return now >= self.retry_lead and len(self.lead_times) < self.cfg.lead_per_hour
+
+    def _leave_lead(self) -> None:
+        """Only navigation failed. Release the known screen, never a purchase dialog."""
+        current = EventView(self.io.frame())
+        if current.lead_setup():
+            self.loop.step("退出主动集结设置", lambda f: (460, 470) if EventView(f).lead_setup() else None,
+                           stabilize=True, timeout=4)
+        elif current.events_back():
+            self.loop.step("退出断流行动", lambda f: EventView(f).events_back(), timeout=4, stabilize=True)
+        self.loop.wait("断流行动返回星图", Frame.repair_view, 6)
+        self.retry_lead = self.clock() + 60
+        self.emit("lead_unavailable")
+
+    def _lead_button(self, f: Frame) -> Point | None:
+        view = EventView(f)
+        if view.lead_setup() and view.wrong_system():
+            raise _DifferentSystem
+        return view.lead_confirm()
+
+    def _lead_once(self, level: int) -> bool:
+        for attempt in range(2):
+            if not self._lead_due():
+                return False
+            if attempt:
+                # Never reuse the pre-jump red button or a stale card.
+                view = EventView(self.io.frame())
+                if not view.lead_target(level):
+                    self.loop.step("抵达后重新定位同等级联合舰队", lambda f:
+                                   v.orbit_target(level) if (v := EventView(f)).ready() else None,
+                                   timeout=4, stabilize=True, before_click=self._lead_due)
+            def target(f: Frame) -> Point | None:
+                v = EventView(f)
+                if self._star_due(v):
+                    raise _PriorityChanged
+                return v.lead_target(level) if v.ready() else None
+
+            card = self.loop.wait("联合征缴舰队等级和红色集结 30", target, 9)
+            if not self.loop.step("主动集结目标", target, timeout=5, stabilize=True,
+                                  before_click=self._lead_due):
+                return False
+            self.loop.wait("主动集结选船页", lambda f: EventView(f).lead_setup() or None, 7)
+            if not self._select_dispatch(recall=False, lead=True):
+                return False
+            reserved = False
+            try:
+                if not self.loop.step("首舰主动集结 30 体力", self._lead_button,
+                                      stabilize=True, timeout=4, before_click=self._lead_due):
+                    return False
+            except _DifferentSystem:
+                pass
+            else:
+                # Reserve the slot at the final input, not at settlement. An
+                # uncertain result still consumes the hourly budget.
+                self.lead_times.append(self.clock())
+                reserved = True
+                self.loop.unverified = True
+                deadline = self.clock() + 2.5
+                while True:
+                    view = EventView(self.io.frame())
+                    if view.lead_setup() and view.wrong_system():
+                        # Explicit rejection, not an unknown payment. Keep
+                        # the reservation until AP has also been checked.
+                        self.loop.unverified = False
+                        self.ap_checked = -math.inf
+                        break
+                    if not view.lead_setup() or self.clock() >= deadline:
+                        return True
+                    self.io.pause(0.12)
+            if attempt or not self.actions.jump(level, card, timeout=self.options.result_timeout):
+                return False
+            # A toast can be returned only after pressing the gold button.
+            # Recheck AP as well before releasing a rejected reservation.
+            before = self.ap
+            self.ap = self._points()
+            if self.ap < before:
+                raise CycleError("setup_retry_ap_changed")
+            if reserved:
+                self.lead_times.pop()
+            if self.options.auto_deploy:
+                self.actions.deploy()
+        return False
+
+    def _try_lead(self) -> bool:
+        if self.ap < JOINT_AP:
+            self._refill(JOINT_AP)
+            return True
+        self.emit("lead_search")
+        try:
+            level = self.actions.discover()
+            sent = level is not None and self._lead_once(level)
+        except _PriorityChanged:
+            self.emit("levy_preempt")
+            return True
+        except (ObservationTimeout, InputNotSent):
+            if self.loop.unverified:
+                raise
+            sent = False
+        if not sent:
+            if self.loop.unverified:
+                raise CycleError("levy_unsettled")
+            self._leave_lead()
+            return True  # refresh the map, AP if necessary, and star priority
+        self.emit("lead_quota", used=len(self.lead_times), limit=self.cfg.lead_per_hour)
+        # The post-submit path is deliberately outside the navigation handler.
+        self._settle("lead")
+        self.loop.unverified = False
         return True
 
     def _defer_recall(self, delay: float, *, empty: bool) -> None:
@@ -296,9 +441,9 @@ class LevyRunner:
             self._leave_recall(empty=remaining == 0)
             return
         try:
-            self._select_dispatch(recall=True)
-            sent = self.loop.step("有剩余次数的单舰召回", lambda f: LevyView(f).recall_confirm(remaining),
-                                  timeout=4, stabilize=True, before_click=lambda: not self._reason())
+            sent = self._select_dispatch(recall=True) and self.loop.step(
+                "有剩余次数的单舰召回", lambda f: LevyView(f).recall_confirm(remaining),
+                timeout=4, stabilize=True, before_click=lambda: not self._reason())
         except (ObservationTimeout, InputNotSent):
             # No submission. A changed count or unverified button must not
             # lead to a charge.
@@ -527,7 +672,7 @@ class LevyRunner:
             self.io.pause(0.1 if not departed and elapsed < 3 else 0.4)
         else:
             raise CycleError("levy_unsettled")
-        cost = JOINT_AP if kind == "joint" else SOLO_AP
+        cost = SOLO_AP if kind == "solo" else JOINT_AP
         before = self.ap
         if idle_miss:
             self.ap, outcome = self._verify_idle_miss(), "round_no_charge"
@@ -546,10 +691,14 @@ class LevyRunner:
             self.retry_solo = self.clock() + 3
             if kind == "joint":
                 self.retry_star = self.clock() + 8
+            if kind == "lead":
+                self.retry_lead = self.clock() + 60
             return
         if kind == "joint":
             self.joint += 1
             self.unreachable.clear()
+        elif kind == "lead":
+            self.led += 1
         else:
             self.solo += 1
         if self.finishing:
@@ -558,14 +707,15 @@ class LevyRunner:
         self.retry_star = 0
         self.retry_solo = 0
         self.search_misses = 0
-        self.emit("round_confirmed", completion="levy_" + kind, rallies=self.solo + self.joint,
-                  solo=self.solo, joint=self.joint)
+        self.emit("round_confirmed", completion="levy_" + kind, rallies=self.solo + self.joint + self.led,
+                  solo=self.solo, joint=self.joint, led=self.led)
         self._repair_returned()
 
-    def run(self) -> LevySummary:
-        self.started = self.clock()
+    def run(self, *, resume: bool = False) -> LevySummary:
+        if not resume:
+            self.started = self.clock()
+            self.emit("levy_started")
         allowance = 0
-        self.emit("levy_started")
         self.ap = self._points()
         while True:
             if not self.finishing and (reason := self._reason()):
@@ -590,13 +740,17 @@ class LevyRunner:
             if self.clock() - self.ap_checked >= 180:
                 self.ap = self._points()
                 continue
+            if self.options.auto_deploy and not self.finishing and self.actions.deploy():
+                continue
             if self._star_due(LevyView(self.io.frame())) and self._try_joint():
+                continue
+            if self._lead_due() and self._try_lead():
                 continue
             if self.cfg.solo and self.clock() >= self.retry_solo and (self.finishing or not self._reason()):
                 self._solo()
             else:
                 self.io.pause(0.6)
-        return LevySummary(reason=self.finishing, ap=self.ap, capacity=CAPACITY, rallies=self.solo + self.joint,
+        return LevySummary(reason=self.finishing, ap=self.ap, capacity=CAPACITY, rallies=self.solo + self.joint + self.led,
                            batches=0, refills=self.refills, cleanup=self.cleanup,
                            elapsed_seconds=round(self.clock() - self.started, 1), repairs=self.repairs,
-                           solo=self.solo, joint=self.joint, recalls=self.recalls, resynced=self.resynced)
+                           solo=self.solo, joint=self.joint, led=self.led, recalls=self.recalls, resynced=self.resynced)

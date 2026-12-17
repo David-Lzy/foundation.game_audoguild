@@ -62,6 +62,13 @@ def _check() -> dict:
         event = ui._settings()
         if "--auto-recall" not in event.arguments():
             raise RuntimeError("Auto recall did not reach the levy worker.")
+        if event.levy.lead_per_hour or not event.retry_forever or not event.auto_deploy:
+            raise RuntimeError("Unexpected activity defaults.")
+        ui.lead_enabled.set(True)
+        ui.lead_limit.set("3")
+        event = ui._settings()
+        if event.levy.lead_per_hour != 3 or "--lead-per-hour" not in event.arguments():
+            raise RuntimeError("Rally limit did not reach the levy worker.")
     finally:
         root.destroy()
 
@@ -73,7 +80,10 @@ def _check() -> dict:
     from foundation_assistant.levy_cycle import LevyRunner
 
     event_templates = {path.stem for path in templates if path.parent.name == "levy"}
-    if not {"gold", "vessel", "joint", "preparing", "fighting", "spark", "join_confirm", "recall_confirm"} <= event_templates:
+    if not {"gold", "vessel", "joint", "preparing", "fighting", "spark", "join_confirm", "recall_confirm",
+            "events", "flow_tab", "found_anchor", "found_fleets", "found_ship", "lead_badge", "lead_title",
+            "wrong_system", "jump", "jump_empty", "deploy_prompt", "deck_first", "deck_title", "deck_empty",
+            "deck_fill"} <= event_templates:
         raise RuntimeError(f"Missing templates for {LevyRunner.__name__}.")
     for path in templates:
         with Image.open(path) as template:

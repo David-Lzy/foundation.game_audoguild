@@ -6,7 +6,9 @@ A Windows tool for Foundation: Galactic Frontier. Tribute Vessel supports the **
 
 在「任务」中可切换到**征缴活动**：首舰独立出击，优先加入带星的联合征缴舰队，空闲时单打 30 级征缴舰。活动仅支持繁体中文游戏。找不到目标时可启用自动召回首舰（默认关闭），每 20 分钟最多 2 次，冷却期间继续搜寻和检查集结。用 `FoundationTributeRunner.exe --levy` 可直接打开活动设置，不会自动出击。
 
-两种任务在战后维修结果不明确时都会复查星图。确认可以继续操作后，保留已结算的出击次数，未确认的维修不计次，不重复提交该轮出击。
+**断流行动**默认关闭。在征缴活动中勾选后，可设置滚动一小时最多主动集结 1–60 次。先检查带星集结，再找列表最右端的最低等级舰队主动集结，最后单打。明确提示不同星系时，先跃迁，核对抵达和目标后才发起集结。贡品船有单独的跃迁开关。
+
+**一键上阵与异常重试**默认开启。繁中游戏提示「上陣戰艦」时，核对首舰空位后补齐并退出舰队页。遇到导航问题会尝试从星图继续，保留上限和已完成次数；未知页面只等待，断线或未确认的消费不会自动重发。详见[操作说明](docs/tribute-loop.md)。
 
 ## 下载 / Download
 
@@ -27,8 +29,10 @@ python -m venv .venv-tribute
 ```
 
 1. Open the game and return to the star map. Use either Traditional Chinese or English in the game's **Text Language** settings.
-2. Choose a task. For Tribute, fill in the nickname without its alliance tag, local vessel level and batch size. For Levy (Traditional Chinese game), select solo attacks, priority joint rallies, or both. Choose a stop mode.
+2. Choose a task. For Tribute, fill in the nickname without its alliance tag, local vessel level and batch size. For Levy (Traditional Chinese game), choose starred rallies, leading event rallies, solo attacks, or a combination in that priority order. Leading is off by default; configure 1–60 per rolling hour. It includes a verified jump if the game reports a different system. Choose a stop mode.
 3. Use **Preview settings** to review the numbers and **Start** to run. The launcher offers Simplified Chinese, Traditional Chinese, and English and defaults to the matching Windows display language, or English for other languages. This does not change the game language.
+
+Navigation retries and prompted auto-deployment for the first fleet are enabled by default. The new jump and deployment controls recognize the Traditional Chinese game. Unknown screens are not clicked; disconnects and unverified orders are not automatically replayed.
 
 要手动操作游戏，请先用 **F9** 正常收尾或 **F8** 急停。运行中游戏失去焦点时，脚本会在键鼠空闲后尝试拉回前台。正式运行会消耗已有体力、药水和维修模组。请先查看游戏条款。
 

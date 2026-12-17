@@ -19,8 +19,11 @@ import win32gui
 from foundation_assistant.games import GameProfile, get_profile
 from foundation_assistant.tribute_loop import (
     AP_COST, DEFAULT_HUNT_RETRY_MINUTES, Desktop, GameDisconnected, RallySetupNotOpened, RallyTargetNotFound,
-    RetryBeforeInput, Stop, TributeLoop, prepare_window, single_instance,
+    InputNotSent, ObservationTimeout, RetryBeforeInput, Stop, TributeLoop, UnstableControl,
+    WrongSystem, prepare_window, single_instance,
 )
+from .event_actions import EventActions
+from .event_vision import EventView
 from foundation_assistant.tribute_loop_vision import Frame, Point, TextReader
 from foundation_assistant.vision.screenshot import capture_window
 from foundation_assistant.win.launch import launch_game
@@ -34,6 +37,7 @@ MIN_RESULT_TIMEOUT = 60
 MAX_BATCH = CAPACITY // AP_COST
 MAX_TOTAL_RALLIES = 10_000
 MAX_HUNT_RETRY_MINUTES = 30
+MAX_LEADS_PER_HOUR = 60
 FOCUS_TIMEOUT = 30
 FOCUS_RETRY_DELAY = 0.55
 FOCUS_SETTLE = 0.16
@@ -62,9 +66,12 @@ class LevyOptions:
     priority: bool = True
     auto_refill: bool = True
     auto_recall: bool = False
+    lead_per_hour: int = 0
 
     def __post_init__(self) -> None:
-        if not (self.solo or self.priority):
+        if type(self.lead_per_hour) is not int or not 0 <= self.lead_per_hour <= MAX_LEADS_PER_HOUR:
+            raise CycleError("invalid_lead_limit")
+        if not (self.solo or self.priority or self.lead_per_hour):
             raise CycleError("levy_no_task")
         if type(self.auto_recall) is not bool or (self.auto_recall and not self.solo):
             raise CycleError("levy_bad_recall")
@@ -83,6 +90,9 @@ class CycleOptions:
     strict_count: bool = False
     hunt_retry_minutes: int | None = DEFAULT_HUNT_RETRY_MINUTES
     levy: LevyOptions | None = None
+    retry_forever: bool = True
+    auto_deploy: bool = True
+    tribute_jump: bool = False
 
     def __post_init__(self) -> None:
         nickname = self.captain.strip()
@@ -116,17 +126,25 @@ class CycleOptions:
 
     def arguments(self) -> list[str]:
         args = ["--result-timeout", str(self.result_timeout)]
+        if not self.retry_forever:
+            args.append("--no-retry-forever")
+        if not self.auto_deploy:
+            args.append("--no-auto-deploy")
         if self.levy is not None:
             args.append("--levy")
+            if self.levy.lead_per_hour:
+                args.extend(("--lead-per-hour", str(self.levy.lead_per_hour)))
             if self.levy.auto_recall:
                 args.append("--auto-recall")
             if not self.levy.priority:
                 args.append("--no-joint")
             if not self.levy.solo:
-                args.append("--joint-only")
+                args.append("--no-solo" if self.levy.lead_per_hour else "--joint-only")
             if not self.levy.auto_refill:
                 args.append("--no-auto-refill")
         else:
+            if self.tribute_jump:
+                args.append("--tribute-jump")
             args.extend((f"--captain={self.captain}", "--level", str(self.level), "--batch-size", str(self.batch_size)))
             if self.hunt_retry_minutes is None:
                 args.append("--no-hunt-retry")
@@ -228,18 +246,22 @@ class CycleRunner:
         return CycleSummary(reason, ap, CAPACITY, self.rallies, self.batches, self.refills,
                             self.cleanup, round(self.clock() - self.started, 1), self.repairs)
 
-    def run(self) -> CycleSummary:
-        self.started = self.clock()
+    def run(self, *, resume: bool = False) -> CycleSummary:
+        if not resume:
+            self.started = self.clock()
         ap = self._points()
         while True:
             if reason := self._reason():
                 return self._finish(reason)
-            batch = self.batches + 1
             size = self.options.batch_size
+            # A navigation failure may occur even in the post-battle UI.
+            # Derive batch progress from confirmed sorties, not worker starts.
+            self.batches, done = divmod(self.rallies, size)
+            batch = self.batches + 1
             if self.options.total_rallies is not None:
-                size = min(size, self.options.total_rallies - self.rallies)
+                size = min(size, done + self.options.total_rallies - self.rallies)
             self.emit("batch_started", batch=batch, size=size)
-            if ap < CAPACITY:
+            if not done and ap < CAPACITY:
                 self.emit("refill_started", ap=ap, capacity=CAPACITY)
                 used = self.game.refill(lambda: self._reason() is None)
                 if used:
@@ -251,9 +273,9 @@ class CycleRunner:
                     return self._finish(reason)
                 if ap < CAPACITY:
                     raise CycleError("refill_not_full", f"AP: {ap}/{CAPACITY}")
-            else:
+            elif not done:
                 self.emit("refill_skipped", ap=ap, capacity=CAPACITY)
-            for number in range(1, size + 1):
+            for number in range(done + 1, size + 1):
                 if reason := self._reason():
                     return self._finish(reason)
                 ap = self._rally(ap, number=number, batch_size=size)
@@ -397,9 +419,103 @@ class CycleDesktop(Desktop):
             self._pressed = False
 
 
+class CycleLoop(TributeLoop):
+    """Recover navigation in place, never start a second worker or replay an order."""
+
+    def __init__(self, io, emit: Event, options: CycleOptions, *, clock=time.monotonic):
+        super().__init__(io, clock=clock, log=lambda message: emit("detail", detail=message))
+        self.publish, self.options = emit, options
+        self.stopping: Callable[[], bool] = lambda: False
+        self.finishing = False
+        self.failures = 0
+
+    def emit(self, event: str, **data) -> None:
+        if event == "round_submitted":
+            self.unverified = True
+        if event in {"round_confirmed", "round_no_charge", "round_ap_resynced"}:
+            self.unverified = False
+            self.failures = 0
+        if event == "finishing":
+            self.finishing = True
+        self.publish(event, **data)
+
+    @staticmethod
+    def _back(frame: Frame) -> Point | None:
+        view = EventView(frame)
+        if pane := frame.refill():
+            return pane[1]
+        if frame.profile() is not None:
+            return frame.profile_close()
+        if view.join_setup() or view.recall_setup() or view.lead_setup() or frame.search_header():
+            return (460, 470)
+        if view.station() and (back := view.find("galaxy_back", (0, 0, 121, 82), 0.82)):
+            return back.center
+        return view.deck_back() or view.war_back() or view.events_back() or frame.mail_back()
+
+    @staticmethod
+    def _transient(exc: Exception) -> bool:
+        return (isinstance(exc, (ObservationTimeout, InputNotSent, UnstableControl, RetryBeforeInput,
+                                 RallyTargetNotFound, RallySetupNotOpened))
+                or isinstance(exc, CycleError) and exc.code in {"focus_recovery_failed", "target_not_ready"})
+
+    def recover(self, problem: Exception, *, reading_only: bool = False) -> None:
+        if (not self.options.retry_forever or not self._transient(problem) or self.finishing
+                or (self.unverified and not reading_only)):
+            raise problem
+        while not self.stopping():
+            delay = min(15, 2 ** min(4, self.failures + 1))
+            self.failures += 1
+            self.emit("auto_retry", delay=delay, cause=type(problem).__name__, attempt=self.failures)
+            try:
+                # F8, F9 and window ownership are still checked during backoff.
+                self.io.pause(delay)
+                for _ in range(4):
+                    if self.stopping():
+                        break
+                    frame = self.io.frame()
+                    if frame.repair_view() is not None:
+                        self.emit("retry_resumed")
+                        return
+                    if not self._back(frame):
+                        break  # Unknown screen: poll without dismissing it.
+                    self.step("识别页面安全返回", self._back, timeout=2, stabilize=True,
+                              before_click=lambda: not self.stopping())
+                    self.io.pause(0.6)
+            except (Stop, RetryBeforeInput) as exc:
+                if not self._transient(exc):
+                    raise
+                problem = exc
+        raise problem
+
+    def read_action_points(self) -> AP:
+        # Even during settlement it is safe to retry *just the read*. Never
+        # unwind an uncertain charge into an outer dispatch retry.
+        while True:
+            try:
+                return super().read_action_points()
+            except (Stop, RetryBeforeInput) as problem:
+                self.recover(problem, reading_only=True)
+
+    def execute(self, runner) -> CycleSummary:
+        runner.started = self.clock()
+        self.stopping = lambda: bool(runner._reason())
+        resume = False
+        while True:
+            try:
+                if not resume:
+                    if self.io.frame().profile() is not None:
+                        self.step("启动前关闭已识别的个人资料页", Frame.profile_close, timeout=25)
+                    self.wait("已登录的星图（游戏文字须为繁体中文或 English）", Frame.map_search, 25)
+                return runner.run(resume=resume)
+            except (Stop, RetryBeforeInput) as exc:
+                self.recover(exc)
+                resume = True
+
+
 class LiveCycleGame:
-    def __init__(self, loop: TributeLoop, emit: Event) -> None:
+    def __init__(self, loop: TributeLoop, emit: Event, actions: EventActions | None = None) -> None:
         self.loop, self.emit = loop, emit
+        self.actions = actions
         self.last_ap: AP | None = None
 
     def read_action_points(self) -> AP:
@@ -411,9 +527,25 @@ class LiveCycleGame:
 
     def rally(self, options: CycleOptions) -> str:
         for attempt in range(2):
+            if self.actions and options.auto_deploy:
+                self.actions.deploy()
             before = self.loop.wait("提交前的星图维修提示基线", Frame.repair_view)
             try:
-                sent = self.loop.start(options.level, preview=False)
+                if options.tribute_jump and self.actions:
+                    sent = self.loop.start(options.level, preview=False, check_jump=True)
+                else:
+                    sent = self.loop.start(options.level, preview=False)
+            except WrongSystem as exc:
+                expected = self.last_ap
+                if attempt or not self.actions or not expected or not options.tribute_jump:
+                    raise
+                if not self.actions.jump(options.level, exc.point, tribute=True, timeout=options.result_timeout):
+                    raise
+                observed = self.read_action_points()
+                if observed[1] != expected[1] or observed[0] < expected[0]:
+                    raise CycleError("setup_retry_ap_changed", f"AP: {expected} → {observed}") from None
+                self.loop.unverified = False
+                continue
             except (RallySetupNotOpened, RallyTargetNotFound) as exc:
                 target_missing = isinstance(exc, RallyTargetNotFound)
                 expected = self.last_ap
@@ -459,25 +591,31 @@ def _live(options: CycleOptions, profile_name: str, emit: Event, owner_pid: int 
         window = prepare_window(profile)
         emit("window_ready")
         desktop = CycleDesktop(profile, window, TextReader(), owner=owner, emit=emit)
-        loop = TributeLoop(desktop, log=lambda message: emit("detail", detail=message))
-        if desktop.frame().profile() is not None:
-            # A safe stop during an AP read can leave the profile open.
-            # Only close the positively identified panel before a new run.
-            loop.step("启动前关闭已识别的个人资料页", Frame.profile_close, timeout=25)
-        loop.wait("已登录的星图（游戏文字须为繁体中文或 English）", Frame.map_search, 25)
+        loop = CycleLoop(desktop, emit, options)
         if options.levy is not None:
             from .levy_cycle import LevyRunner
 
-            return LevyRunner(loop, options, emit, lambda: desktop.finish_requested).run()
-        return CycleRunner(LiveCycleGame(loop, emit), options, emit=emit,
-                           finish_requested=lambda: desktop.finish_requested).run()
+            runner = LevyRunner(loop, options, loop.emit, lambda: desktop.finish_requested)
+        else:
+            actions = EventActions(loop, loop.emit, lambda: loop.stopping() or loop.finishing)
+            runner = CycleRunner(LiveCycleGame(loop, loop.emit, actions), options, emit=loop.emit,
+                                 finish_requested=lambda: desktop.finish_requested)
+        return loop.execute(runner)
 
 
 def add_parser(subparsers) -> None:
     parser = subparsers.add_parser("tribute-cycle", help="Run repeated AP refill and Tribute Vessel batches.")
     parser.add_argument("--captain", default="", help="Exact nickname without the alliance tag (required for Tribute).")
     parser.add_argument("--levy", action="store_true", help="First flagship: level 30 levy ships and priority joint rallies.")
-    parser.add_argument("--no-joint", action="store_true", help="Levy: solo attacks only.")
+    parser.add_argument("--no-joint", action="store_true", help="Levy: do not join other players' rallies.")
+    parser.add_argument("--no-solo", action="store_true", help="Levy: disable level 30 solo attacks.")
+    parser.add_argument("--lead-per-hour", type=int, default=0,
+                        help="Levy: initiate rallies on the lowest Disruption fleet, 1–60 per rolling hour (0 off).")
+    parser.add_argument("--no-retry-forever", dest="retry_forever", action="store_false",
+                        help="Stop rather than recover from navigation failures.")
+    parser.add_argument("--no-auto-deploy", dest="auto_deploy", action="store_false",
+                        help="Do not use one-click deployment when fleet 1 is missing ships.")
+    parser.add_argument("--tribute-jump", action="store_true", help="Tribute: jump on an explicit wrong-system message.")
     parser.add_argument("--joint-only", action="store_true", help="Levy: wait for joint rallies; no solo attacks.")
     parser.add_argument("--no-auto-refill", action="store_true", help="Levy: stop rather than use an AP potion.")
     parser.add_argument("--auto-recall", action="store_true",
@@ -504,21 +642,29 @@ def add_parser(subparsers) -> None:
 
 
 def command(args: argparse.Namespace) -> int:
-    if not args.levy and (args.no_joint or args.joint_only or args.no_auto_refill or args.auto_recall):
+    if not args.levy and (args.no_joint or args.joint_only or args.no_auto_refill or args.auto_recall
+                          or args.lead_per_hour or args.no_solo):
         args.tribute_cycle_parser.error("Event options require --levy.")
+    if args.levy and args.tribute_jump:
+        args.tribute_cycle_parser.error("--tribute-jump is for Tribute only.")
+    if args.joint_only and (args.lead_per_hour or args.no_joint):
+        args.tribute_cycle_parser.error("--joint-only cannot be combined with leading or disabling joint rallies.")
     if args.levy and args.level not in (None, 30):
         args.tribute_cycle_parser.error("The levy event only supports level 30.")
     try:
-        levy = (LevyOptions(not args.joint_only, not args.no_joint, not args.no_auto_refill, args.auto_recall)
+        levy = (LevyOptions(not (args.joint_only or args.no_solo), not args.no_joint,
+                            not args.no_auto_refill, args.auto_recall, args.lead_per_hour)
                 if args.levy else None)
         level = args.level if args.level is not None else (30 if levy else 3)
         cfg = CycleOptions(args.captain, level, args.batch_size, args.hours, args.result_timeout,
                            args.launch_path, args.repair_after_rally, args.total_rallies, args.strict_count,
-                           hunt_retry_minutes=args.hunt_retry_minutes, levy=levy)
+                           hunt_retry_minutes=args.hunt_retry_minutes, levy=levy, retry_forever=args.retry_forever,
+                           auto_deploy=args.auto_deploy, tribute_jump=args.tribute_jump)
     except CycleError as exc:
         args.tribute_cycle_parser.error(exc.code)
     if not args.execute:
         plan = {"mode": "plan", "size": [1920, 1080], "action_point_cap": CAPACITY,
+                "retry_forever": cfg.retry_forever, "auto_deploy": cfg.auto_deploy,
                 "level": cfg.level, "batch_size": cfg.batch_size, "hours": cfg.hours,
                 "repair_after_rally": cfg.repair_after_rally, "hunt_retry_minutes": cfg.hunt_retry_minutes,
                 "final_ap_below": None if cfg.strict_count else CAPACITY}
@@ -526,6 +672,8 @@ def command(args: argparse.Namespace) -> int:
             plan.pop("batch_size")
             plan.pop("hunt_retry_minutes")
             plan.update(activity="levy", level=30, flagship=1, **vars(levy))
+        else:
+            plan.update(tribute_jump=cfg.tribute_jump)
         if cfg.total_rallies is not None:
             plan.update(total_rallies=cfg.total_rallies, strict_count=cfg.strict_count)
         print(json.dumps(plan, ensure_ascii=False))

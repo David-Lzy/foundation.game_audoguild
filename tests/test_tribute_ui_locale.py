@@ -149,3 +149,36 @@ def test_levy_ui_preserves_tribute_and_only_passes_active_options(root):
     assert "at least one" in app.status_text["text"]
     app.activity.set("tribute")
     assert app._settings() == saved
+
+
+def test_active_rallies_opt_in_limit_and_shared_navigation_controls(root):
+    app = ui.TributeUI(root, captain="Test captain", english=True)
+    app.activity.set("levy")
+    assert app.lead_spin.instate(["disabled"])
+    assert app._settings().auto_deploy and app._settings().retry_forever
+    app.lead_enabled.set(True)
+    assert not app.lead_spin.instate(["disabled"])
+    app.levy_solo.set(False)
+    app.levy_priority.set(False)
+    for bad in ("0", "61", "not a number"):
+        app.lead_limit.set(bad)
+        app.validate()
+        assert "1" in app.status_text["text"] and "60" in app.status_text["text"]
+    app.lead_limit.set("7")
+    app.retry_forever.set(False)
+    app.auto_deploy.set(False)
+    app.tribute_jump.set(True)
+    for index in range(3):
+        app.lang_box.current(index)
+        app._language()
+        app.validate()
+        assert "7" in app.status_text["text"]
+        assert app._event_text(dict(event="round_submitted", activity="lead"))
+        assert "17" in app._event_text(dict(event="round_confirmed", solo=1, joint=3, led=17))
+        assert "12" in app._event_text(dict(event="auto_retry", delay=12, attempt=2))
+        opts = app._settings()
+        assert opts.levy.lead_per_hour == 7 and not opts.tribute_jump
+        assert not opts.retry_forever and not opts.auto_deploy
+    app.activity.set("tribute")
+    assert "--lead-per-hour" not in app._settings().arguments()
+    assert app._settings().tribute_jump
