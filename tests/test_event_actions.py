@@ -317,7 +317,7 @@ def test_still_open_lead_requires_proof_of_no_debit_and_continues_from_map():
     game = Replay(retained_lead(), ((460, 470), Scene().star_map()),
                   ((1879, 673), Scene().star_map().target()),
                   ((1124, 713), Scene().star_map(busy=True)), returned(),
-                  points=(298, 298, 298, 298, 288, 288), levy=LevyOptions(lead_per_hour=10))
+                  points=(298, 298, 298, 298, 288, 288), levy=LevyOptions(lead_per_hour=10), retry_forever=True)
     r = game.runner
     r.ap = 296
     r.ap_checked = -240
@@ -344,7 +344,8 @@ def test_ambiguous_or_charged_lead_never_clicks(ap, retry):
 
 @pytest.mark.parametrize("busy,points", [(True, ()), (False, (296, 266))])
 def test_dismissed_lead_late_departure_or_debit_never_starts_another(busy, points):
-    game = Replay(retained_lead("296"), ((460, 470), Scene().star_map(busy=busy)), points=points)
+    game = Replay(retained_lead("296"), ((460, 470), Scene().star_map(busy=busy)), points=points,
+                  retry_forever=True)
     game.runner.ap = 296
     game.runner.lead_times.append(0)
     with pytest.raises(CycleError) as exc:
@@ -376,17 +377,20 @@ def test_tribute_jump_rechecks_ap_and_researches_only_once():
     assert len(calls) == 1
 
 
-def test_recovery_reopens_only_a_known_page_and_preserves_batch_budget():
+@pytest.mark.parametrize("misses", [1, 6])
+def test_recovery_reopens_only_a_known_page_and_preserves_batch_budget(misses):
     replay = Replay(Scene().star_map(), ((605, 35), Scene().star_map()))
-    options = CycleOptions("Test", batch_size=2, total_rallies=2, strict_count=True, repair_after_rally=False)
+    options = CycleOptions("Test", batch_size=2, total_rallies=2, strict_count=True, repair_after_rally=False,
+                           retry_forever=True)
     loop = CycleLoop(replay, replay.emit, options, clock=lambda: replay.now)
-    points = iter((300, 270, 270, 240, 240))
+    points = iter([300, 270] + [270] * misses + [240, 240])
     calls = []
 
     def rally(_):
         calls.append(replay.now)
         if len(calls) == 2:
             replay.current = deck()
+        if 2 <= len(calls) <= 1 + misses:
             raise ObservationTimeout("navigation")
         return "repair_icon"
 
@@ -394,23 +398,24 @@ def test_recovery_reopens_only_a_known_page_and_preserves_batch_budget():
                          options, emit=loop.emit, finish_requested=lambda: False, clock=loop.clock)
     result = loop.execute(runner)
     assert (result.rallies, result.batches, result.refills) == (2, 1, 0)
-    assert len(calls) == 3 and result.elapsed_seconds >= 2 and replay.clicks == [(605, 35)]
-    assert replay.events.count("auto_retry") == replay.events.count("retry_resumed") == 1
+    assert len(calls) == misses + 2 and result.elapsed_seconds >= 2 and replay.clicks == [(605, 35)]
+    assert replay.events.count("auto_retry") == replay.events.count("retry_resumed") == misses
+    assert [r["delay"] for r in replay.records if r["event"] == "auto_retry"] == [2, 4, 8, 15, 15, 15][:misses]
 
 
 def test_recovery_unknown_screen_passive_wait_and_deadline():
     replay = Replay(Scene())
-    loop = CycleLoop(replay, replay.emit, CycleOptions("Test"), clock=lambda: replay.now)
+    loop = CycleLoop(replay, replay.emit, CycleOptions("Test", retry_forever=True), clock=lambda: replay.now)
     loop.stopping = lambda: replay.now >= 30
     with pytest.raises(ObservationTimeout):
         loop.recover(ObservationTimeout("unknown"))
     assert [r["delay"] for r in replay.records] == [2, 4, 8, 15, 15]
-    assert not replay.clicks
+    assert replay.now == 30 and not replay.clicks
 
 
 def test_unsettled_read_retries_only_the_read_not_the_action(monkeypatch):
     replay = Replay(Scene().star_map())
-    loop = CycleLoop(replay, replay.emit, CycleOptions("Test"), clock=lambda: replay.now)
+    loop = CycleLoop(replay, replay.emit, CycleOptions("Test", retry_forever=True), clock=lambda: replay.now)
     checks = iter([None, None, (82, 300)])
 
     def read(_self):
@@ -449,7 +454,7 @@ def test_lead_only_cli_and_defaults(capsys):
     assert plan["lead_retry_minutes"] == 17
     assert cli("--levy") == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["lead_per_hour"] == 0 and plan["auto_deploy"] and plan["retry_forever"]
+    assert plan["lead_per_hour"] == 0 and plan["auto_deploy"] and not plan["retry_forever"]
     assert plan["lead_retry_minutes"] == 30
     for invalid in (-1, 61, True):
         with pytest.raises(CycleError):
@@ -461,3 +466,12 @@ def test_lead_only_cli_and_defaults(capsys):
                   ("--levy", "--lead-per-hour", "2", "--lead-retry-minutes", "0")):
         with pytest.raises(SystemExit, match="2"):
             cli(*flags)
+
+
+@pytest.mark.parametrize("activity", [("--captain", "Test"), ("--levy",)])
+def test_indefinite_retry_requires_explicit_opt_in(activity, capsys):
+    for flags, expected in [((), False), (("--retry-forever",), True), (("--no-retry-forever",), False)]:
+        assert cli(*activity, *flags) == 0
+        assert json.loads(capsys.readouterr().out)["retry_forever"] is expected
+    with pytest.raises(SystemExit, match="2"):
+        cli(*activity, "--retry-forever", "--no-retry-forever")

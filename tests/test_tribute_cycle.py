@@ -245,7 +245,10 @@ def test_cli_plan_never_launches_game(monkeypatch, capsys):
     assert args.func(args) == 0
     assert json.loads(capsys.readouterr().out) == {"mode": "plan", "size": [1920, 1080], "action_point_cap": 300,
                                                 "level": 3, "batch_size": 8, "hours": 1.5,
-                                                "auto_deploy": True, "retry_forever": True, "tribute_jump": False,
+                                                "auto_deploy": True, "retry_forever": False, "tribute_jump": False,
+                                                "tribute": {"check_idle": True, "first_ship": False, "retry_minutes": 5,
+                                                            "wait_return": True, "ap_recheck": True, "mail": True,
+                                                            "recall": False},
                                                 "repair_after_rally": True, "hunt_retry_minutes": 5, "final_ap_below": 300}
 
 

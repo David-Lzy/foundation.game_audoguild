@@ -9,7 +9,7 @@ import json
 import math
 from pathlib import Path
 import time
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 import win32api
 import win32con
@@ -29,11 +29,16 @@ from foundation_assistant.vision.screenshot import capture_window
 from foundation_assistant.win.launch import launch_game
 from foundation_assistant.win.window import GameWindow, find_game_window
 
+if TYPE_CHECKING:
+    from .tribute_rally import TributeWatch
+
 
 CAPACITY = 300
 DEFAULT_BATCH = 8
 DEFAULT_TIMEOUT = 480
 DEFAULT_LEAD_RETRY_MINUTES = 30
+DEFAULT_TRIBUTE_RETRY_MINUTES = 5
+DEFAULT_RETRY_FOREVER = False
 MIN_RESULT_TIMEOUT = 60
 MAX_BATCH = CAPACITY // AP_COST
 MAX_TOTAL_RALLIES = 10_000
@@ -83,6 +88,42 @@ class LevyOptions:
 
 
 @dataclass(frozen=True)
+class TributeOptions:
+    check_idle: bool = True
+    first_ship: bool = False
+    retry_minutes: int | None = DEFAULT_TRIBUTE_RETRY_MINUTES
+    wait_return: bool = True
+    ap_recheck: bool = True
+    mail: bool = True
+    recall: bool = False
+
+    def __post_init__(self) -> None:
+        minutes = self.retry_minutes
+        if minutes is not None and (type(minutes) is not int or not 1 <= minutes <= 1440):
+            raise CycleError("invalid_tribute_retry")
+
+    def arguments(self) -> list[str]:
+        flags = []
+        if not self.check_idle:
+            flags.append("--no-tribute-idle")
+        if self.first_ship:
+            flags.append("--tribute-first")
+        if self.retry_minutes is None:
+            flags.append("--no-tribute-retry")
+        elif self.retry_minutes != DEFAULT_TRIBUTE_RETRY_MINUTES:
+            flags.extend(("--tribute-retry-minutes", str(self.retry_minutes)))
+        if not self.wait_return:
+            flags.append("--no-tribute-wait-return")
+        if not self.ap_recheck:
+            flags.append("--no-tribute-ap-recheck")
+        if not self.mail:
+            flags.append("--no-tribute-mail")
+        if self.recall:
+            flags.append("--tribute-recall")
+        return flags
+
+
+@dataclass(frozen=True)
 class CycleOptions:
     captain: str
     level: int = 3
@@ -95,9 +136,10 @@ class CycleOptions:
     strict_count: bool = False
     hunt_retry_minutes: int | None = DEFAULT_HUNT_RETRY_MINUTES
     levy: LevyOptions | None = None
-    retry_forever: bool = True
+    retry_forever: bool = DEFAULT_RETRY_FOREVER
     auto_deploy: bool = True
     tribute_jump: bool = False
+    tribute: TributeOptions = TributeOptions()
 
     def __post_init__(self) -> None:
         nickname = self.captain.strip()
@@ -131,8 +173,8 @@ class CycleOptions:
 
     def arguments(self) -> list[str]:
         args = ["--result-timeout", str(self.result_timeout)]
-        if not self.retry_forever:
-            args.append("--no-retry-forever")
+        if self.retry_forever:
+            args.append("--retry-forever")
         if not self.auto_deploy:
             args.append("--no-auto-deploy")
         if self.levy is not None:
@@ -149,6 +191,7 @@ class CycleOptions:
             if not self.levy.auto_refill:
                 args.append("--no-auto-refill")
         else:
+            args.extend(self.tribute.arguments())
             if self.tribute_jump:
                 args.append("--tribute-jump")
             args.extend((f"--captain={self.captain}", "--level", str(self.level), "--batch-size", str(self.batch_size)))
@@ -169,10 +212,16 @@ class CycleOptions:
         return args
 
 
+@dataclass(frozen=True)
+class RallyReceipt:
+    source: str
+    ap: int
+
+
 class CycleGame(Protocol):
     def read_action_points(self) -> AP: ...
     def refill(self, allow_use: Callable[[], bool]) -> bool: ...
-    def rally(self, options: CycleOptions) -> str: ...
+    def rally(self, options: CycleOptions) -> str | RallyReceipt: ...
     def repair(self) -> bool | None: ...
 
 
@@ -196,9 +245,13 @@ class CycleRunner:
         self.finish_requested, self.clock = finish_requested, clock
         self.started = 0.0
         self.rallies = self.batches = self.refills = self.cleanup = self.repairs = 0
+        self.resynced = 0
+
+    def _counted(self) -> int:
+        return self.rallies + (self.resynced if self.options.strict_count else 0)
 
     def _reason(self) -> str | None:
-        if self.options.total_rallies is not None and self.rallies >= self.options.total_rallies:
+        if self.options.total_rallies is not None and self._counted() >= self.options.total_rallies:
             return "count_limit"
         if self.finish_requested():
             return "requested"
@@ -218,8 +271,24 @@ class CycleRunner:
             raise CycleError("not_enough_ap", f"AP: {ap}/{CAPACITY}")
         self.emit("cleanup_round" if cleanup else "round_started", batch=self.batches + 1, number=number,
                   size=batch_size or self.options.batch_size, level=self.options.level, ap=ap, capacity=CAPACITY)
-        source = self.game.rally(self.options)
-        if source not in {"repair_icon", "victory_mail"}:
+        result = self.game.rally(self.options)
+        if isinstance(result, RallyReceipt):
+            source, afterward = result.source, result.ap
+            if source == "not_sent" and self._reason() and not cleanup:
+                return afterward
+            if source in {"round_no_charge", "round_ap_resynced"}:
+                if source == "round_ap_resynced":
+                    self.resynced += 1
+                self.emit(source, ap=afterward, ap_before=ap, cost=AP_COST, resynced=self.resynced)
+                if cleanup or (source == "round_no_charge" and self.options.tribute.retry_minutes is None):
+                    raise CycleError("tribute_not_formed" if source == "round_no_charge" else "cleanup_limit")
+                return afterward
+        else:
+            source = result
+            afterward = self._points()
+            if afterward >= ap:
+                raise CycleError("no_ap_decrease", f"AP: {ap} → {afterward}/{CAPACITY}")
+        if source not in {"repair_icon", "victory_mail", "flagship_return"}:
             raise CycleError("unverified_completion")
         self.rallies += 1
         if cleanup:
@@ -230,9 +299,6 @@ class CycleRunner:
             if repaired:
                 self.repairs += 1
             self.emit(repair_event(repaired), repairs=self.repairs)
-        afterward = self._points()
-        if afterward >= ap:
-            raise CycleError("no_ap_decrease", f"AP: {ap} → {afterward}/{CAPACITY}")
         return afterward
 
     def _finish(self, reason: str) -> CycleSummary:
@@ -245,9 +311,9 @@ class CycleRunner:
         # does not fall or a match runs beyond a bounded finishing allowance.
         allowance = max(0, math.ceil((ap - CAPACITY + 1) / 20))
         limit = self.options.total_rallies if self.options.strict_count else None
-        while ap >= CAPACITY and self.cleanup < allowance and (limit is None or self.rallies < limit):
+        while ap >= CAPACITY and self.cleanup < allowance and (limit is None or self._counted() < limit):
             ap = self._rally(ap, number=self.cleanup + 1, cleanup=True)
-        if ap >= CAPACITY and (limit is None or self.rallies < limit):
+        if ap >= CAPACITY and (limit is None or self._counted() < limit):
             raise CycleError("cleanup_limit", f"AP: {ap}/{CAPACITY}")
         return CycleSummary(reason, ap, CAPACITY, self.rallies, self.batches, self.refills,
                             self.cleanup, round(self.clock() - self.started, 1), self.repairs)
@@ -265,7 +331,7 @@ class CycleRunner:
             self.batches, done = divmod(self.rallies, size)
             batch = self.batches + 1
             if self.options.total_rallies is not None:
-                size = min(size, done + self.options.total_rallies - self.rallies)
+                size = min(size, done + self.options.total_rallies - self._counted())
             self.emit("batch_started", batch=batch, size=size)
             if not done and ap < CAPACITY:
                 self.emit("refill_started", ap=ap, capacity=CAPACITY)
@@ -281,10 +347,14 @@ class CycleRunner:
                     raise CycleError("refill_not_full", f"AP: {ap}/{CAPACITY}")
             elif not done:
                 self.emit("refill_skipped", ap=ap, capacity=CAPACITY)
-            for number in range(done + 1, size + 1):
+            # A verified cancellation is not a completed slot. Do not restart
+            # the batch (or use another potion) while waiting to retry it.
+            while done < size:
                 if reason := self._reason():
                     return self._finish(reason)
-                ap = self._rally(ap, number=number, batch_size=size)
+                before = self.rallies
+                ap = self._rally(ap, number=done + 1, batch_size=size)
+                done += self.rallies - before
             if size == self.options.batch_size:
                 self.batches += 1
                 self.emit("batch_done", batches=self.batches, rallies=self.rallies, ap=ap, capacity=CAPACITY)
@@ -452,7 +522,8 @@ class CycleLoop(TributeLoop):
             return pane[1]
         if frame.profile() is not None:
             return frame.profile_close()
-        if view.join_setup() or view.recall_setup() or view.lead_setup() or frame.search_header():
+        if (view.join_setup() or view.recall_setup() or view.lead_setup() or frame.search_header()
+                or frame.setup_rally()):
             return (460, 470)
         if view.station() and (back := view.find("galaxy_back", (0, 0, 121, 82), 0.82)):
             return back.center
@@ -464,17 +535,27 @@ class CycleLoop(TributeLoop):
                                  RallyTargetNotFound, RallySetupNotOpened))
                 or isinstance(exc, CycleError) and exc.code in {"focus_recovery_failed", "target_not_ready"})
 
+    def retry_pause(self, problem: Exception) -> bool:
+        """Back off without losing the current order or delaying a requested stop."""
+        if not self.options.retry_forever or self.finishing or self.stopping():
+            return False
+        delay = min(15, 2 ** min(4, self.failures + 1))
+        self.failures += 1
+        self.emit("auto_retry", delay=delay, cause=type(problem).__name__, attempt=self.failures)
+        for _ in range(delay):
+            self.io.pause(1)
+            if self.stopping():
+                return False
+        return True
+
     def recover(self, problem: Exception, *, reading_only: bool = False) -> None:
         if (not self.options.retry_forever or not self._transient(problem) or self.finishing
                 or (self.unverified and not reading_only)):
             raise problem
-        while not self.stopping():
-            delay = min(15, 2 ** min(4, self.failures + 1))
-            self.failures += 1
-            self.emit("auto_retry", delay=delay, cause=type(problem).__name__, attempt=self.failures)
+        while True:
             try:
-                # F8, F9 and window ownership are still checked during backoff.
-                self.io.pause(delay)
+                if not self.retry_pause(problem):
+                    break
                 for _ in range(4):
                     if self.stopping():
                         break
@@ -519,28 +600,38 @@ class CycleLoop(TributeLoop):
 
 
 class LiveCycleGame:
-    def __init__(self, loop: TributeLoop, emit: Event, actions: EventActions | None = None) -> None:
+    def __init__(self, loop: TributeLoop, emit: Event, actions: EventActions | None = None,
+                 watch: TributeWatch | None = None) -> None:
         self.loop, self.emit = loop, emit
-        self.actions = actions
+        self.actions, self.watch = actions, watch
         self.last_ap: AP | None = None
 
     def read_action_points(self) -> AP:
         self.last_ap = self.loop.read_action_points()
+        if self.watch:
+            self.watch.ap_at = self.loop.clock()
         return self.last_ap
 
     def refill(self, allow_use: Callable[[], bool]) -> bool:
         return self.loop.refill(preview=False, allow_use=allow_use)
 
-    def rally(self, options: CycleOptions) -> str:
+    def rally(self, options: CycleOptions) -> str | RallyReceipt:
+        watch = self.watch
         for attempt in range(2):
+            if watch:
+                if self.last_ap is None:
+                    raise CycleError("unknown_capacity")
+                if not watch.prepare(self.last_ap[0]):
+                    return RallyReceipt("not_sent", watch.before)
+                self.last_ap = (watch.before, CAPACITY)
             if self.actions and options.auto_deploy:
                 self.actions.deploy()
             before = self.loop.wait("提交前的星图维修提示基线", Frame.repair_view)
             try:
+                kwargs = {"watch": watch} if watch else {}
                 if options.tribute_jump and self.actions:
-                    sent = self.loop.start(options.level, preview=False, check_jump=True)
-                else:
-                    sent = self.loop.start(options.level, preview=False)
+                    kwargs["check_jump"] = True
+                sent = self.loop.start(options.level, preview=False, **kwargs)
             except WrongSystem as exc:
                 expected = self.last_ap
                 if attempt or not self.actions or not expected or not options.tribute_jump:
@@ -555,21 +646,39 @@ class LiveCycleGame:
             except (RallySetupNotOpened, RallyTargetNotFound) as exc:
                 target_missing = isinstance(exc, RallyTargetNotFound)
                 expected = self.last_ap
-                if attempt or expected is None:
+                if expected is None:
+                    raise
+                if attempt and not (watch and target_missing and watch.notice):
                     if target_missing:
                         raise CycleError("target_not_ready", str(exc)) from None
                     raise
+                # A search can overlap the game's passive +1 AP tick. Capture
+                # the elapsed allowance before refreshing the read timestamp.
+                regen = watch.regen_allowance() if watch else 0
                 observed = self.read_action_points()
-                if observed != expected:
+                if observed[1] != expected[1] or not 0 <= observed[0] - expected[0] <= regen:
                     raise CycleError("setup_retry_ap_changed", f"AP: {expected} → {observed}") from None
+                if watch and target_missing:
+                    watch.missed()
+                if attempt:
+                    raise CycleError("target_not_ready", str(exc)) from None
                 self.emit("target_retry" if target_missing else "setup_retry", ap=observed[0], capacity=observed[1])
                 continue
             if sent is None:
+                if watch and not watch.allowed():
+                    watch.cancel_navigation()
+                    return RallyReceipt("not_sent", watch.before)
                 raise CycleError("not_submitted")
             self.emit("round_submitted", repair_already_visible=before.button is not None)
-            return self.loop.wait_battle_end(options.captain, options.level, sent, options.result_timeout,
-                                             repair_already_visible=before.button is not None,
-                                             hunt_retry_minutes=options.hunt_retry_minutes, emit=self.emit)
+            source = self.loop.wait_battle_end(options.captain, options.level, sent, options.result_timeout,
+                                               repair_already_visible=before.button is not None, watch=watch,
+                                               hunt_retry_minutes=options.hunt_retry_minutes, emit=self.emit)
+            if not watch:
+                return source
+            receipt = watch.settle(source)
+            self.last_ap = receipt.ap, CAPACITY
+            watch.ap_at = self.loop.clock()
+            return receipt
         raise AssertionError("unreachable")
 
     def repair(self) -> bool | None:
@@ -603,8 +712,11 @@ def _live(options: CycleOptions, profile_name: str, emit: Event, owner_pid: int 
 
             runner = LevyRunner(loop, options, loop.emit, lambda: desktop.finish_requested)
         else:
+            from .tribute_rally import TributeWatch
+
             actions = EventActions(loop, loop.emit, lambda: loop.stopping() or loop.finishing)
-            runner = CycleRunner(LiveCycleGame(loop, loop.emit, actions), options, emit=loop.emit,
+            game = LiveCycleGame(loop, loop.emit, actions, TributeWatch(loop, actions))
+            runner = CycleRunner(game, options, emit=loop.emit,
                                  finish_requested=lambda: desktop.finish_requested)
         return loop.execute(runner)
 
@@ -619,11 +731,30 @@ def add_parser(subparsers) -> None:
                         help="Levy: initiate rallies on the lowest Disruption fleet, 1–60 per rolling hour (0 off).")
     parser.add_argument("--lead-retry-minutes", type=int,
                         help="Minutes before leading again after a verified no-charge rally (1–1440, default: 30).")
-    parser.add_argument("--no-retry-forever", dest="retry_forever", action="store_false",
-                        help="Stop rather than recover from navigation failures.")
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--retry-forever", action="store_true",
+                          help="Keep retrying recoverable errors without replaying pending orders (default: off).")
+    recovery.add_argument("--no-retry-forever", dest="retry_forever", action="store_false",
+                          help="Disable indefinite recovery (default).")
+    parser.set_defaults(retry_forever=DEFAULT_RETRY_FOREVER)
     parser.add_argument("--no-auto-deploy", dest="auto_deploy", action="store_false",
                         help="Do not use one-click deployment when fleet 1 is missing ships.")
     parser.add_argument("--tribute-jump", action="store_true", help="Tribute: jump on an explicit wrong-system message.")
+    parser.add_argument("--tribute-first", action="store_true", help="Require independent ship 1 for Tribute.")
+    parser.add_argument("--no-tribute-idle", dest="tribute_idle", action="store_false",
+                        help="Disable optional idle checks; fixed ship 1 still requires an idle ship.")
+    retry = parser.add_mutually_exclusive_group()
+    retry.add_argument("--tribute-retry-minutes", type=int, default=DEFAULT_TRIBUTE_RETRY_MINUTES,
+                       help="Delay after a verified no-charge cancellation (1–1440 minutes, default 5).")
+    retry.add_argument("--no-tribute-retry", dest="tribute_retry_minutes", action="store_const", const=None)
+    parser.add_argument("--no-tribute-wait-return", dest="tribute_wait_return", action="store_false",
+                        help="Do not extend a Tribute timeout while ship 1 is still deployed.")
+    parser.add_argument("--no-tribute-ap-recheck", dest="tribute_ap_recheck", action="store_false",
+                        help="Stop on unexpected Tribute AP instead of rechecking.")
+    parser.add_argument("--no-tribute-mail", dest="tribute_mail", action="store_false",
+                        help="Disable the Hunt mail fallback for Tribute.")
+    parser.add_argument("--tribute-recall", action="store_true",
+                        help="Recall ship 1 after three verified no-target searches (Traditional Chinese).")
     parser.add_argument("--joint-only", action="store_true", help="Levy: wait for joint rallies; no solo attacks.")
     parser.add_argument("--no-auto-refill", action="store_true", help="Levy: stop rather than use an AP potion.")
     parser.add_argument("--auto-recall", action="store_true",
@@ -662,6 +793,10 @@ def command(args: argparse.Namespace) -> int:
     if args.levy and args.level not in (None, 30):
         args.tribute_cycle_parser.error("The levy event only supports level 30.")
     try:
+        tribute = TributeOptions(args.tribute_idle, args.tribute_first, args.tribute_retry_minutes,
+                                 args.tribute_wait_return, args.tribute_ap_recheck, args.tribute_mail, args.tribute_recall)
+        if args.levy and tribute != TributeOptions():
+            args.tribute_cycle_parser.error("Tribute recovery options cannot be used with --levy.")
         levy = (LevyOptions(not (args.joint_only or args.no_solo), not args.no_joint,
                             not args.no_auto_refill, args.auto_recall, args.lead_per_hour,
                             lead_retry_minutes=(DEFAULT_LEAD_RETRY_MINUTES if args.lead_retry_minutes is None
@@ -671,7 +806,7 @@ def command(args: argparse.Namespace) -> int:
         cfg = CycleOptions(args.captain, level, args.batch_size, args.hours, args.result_timeout,
                            args.launch_path, args.repair_after_rally, args.total_rallies, args.strict_count,
                            hunt_retry_minutes=args.hunt_retry_minutes, levy=levy, retry_forever=args.retry_forever,
-                           auto_deploy=args.auto_deploy, tribute_jump=args.tribute_jump)
+                            auto_deploy=args.auto_deploy, tribute_jump=args.tribute_jump, tribute=tribute)
     except CycleError as exc:
         args.tribute_cycle_parser.error(exc.code)
     if not args.execute:
@@ -685,7 +820,7 @@ def command(args: argparse.Namespace) -> int:
             plan.pop("hunt_retry_minutes")
             plan.update(activity="levy", level=30, flagship=1, **vars(levy))
         else:
-            plan.update(tribute_jump=cfg.tribute_jump)
+            plan.update(tribute_jump=cfg.tribute_jump, tribute=vars(cfg.tribute))
         if cfg.total_rallies is not None:
             plan.update(total_rallies=cfg.total_rallies, strict_count=cfg.strict_count)
         print(json.dumps(plan, ensure_ascii=False))
@@ -696,7 +831,7 @@ def command(args: argparse.Namespace) -> int:
             record = {"event": event, "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), **fields}
             print(json.dumps(record, ensure_ascii=False), file=stream, flush=True)
 
-        emit("preparing")
+        emit("preparing", retry_forever=cfg.retry_forever)
         try:
             summary = _live(cfg, args.profile, emit, args.owner_pid)
         except KeyboardInterrupt:

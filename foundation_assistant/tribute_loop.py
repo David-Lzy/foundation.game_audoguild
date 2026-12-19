@@ -5,7 +5,7 @@ import argparse
 from contextlib import contextmanager
 import math
 import time
-from typing import Callable, Protocol, TypeVar
+from typing import TYPE_CHECKING, Callable, Protocol, TypeVar
 
 from PIL import Image
 import win32api
@@ -18,6 +18,9 @@ from foundation_assistant.tribute_loop_vision import Frame, Point, RALLY_COST, S
 from foundation_assistant.vision.screenshot import capture_window
 from foundation_assistant.win.input import get_input_backend
 from foundation_assistant.win.window import GameWindow, find_game_window, resize_client_area
+
+if TYPE_CHECKING:
+    from .tribute_rally import TributeWatch
 
 
 MIN_WAIT = 180
@@ -274,7 +277,7 @@ class TributeLoop:
                 if current == previous:
                     unchanged += 1
                     if unchanged >= 3:
-                        raise Stop(f"等级停在 {current}，无法调到 {desired}；可能超过当前可选范围。")
+                        raise UnstableControl(f"等级停在 {current}，无法调到 {desired}；可能超过当前可选范围。")
                     distance = min(85, distance + 9)
                 else:
                     if not changed and (current - previous) * (desired - previous) < 0:
@@ -314,7 +317,8 @@ class TributeLoop:
                 return False
             self.io.pause(0.10)
 
-    def start(self, level: int, *, preview: bool, check_jump: bool = False) -> float | None:
+    def start(self, level: int, *, preview: bool, check_jump: bool = False,
+              watch: TributeWatch | None = None) -> float | None:
         if self.io.frame().search_header() is None:
             self.step("地图放大镜", Frame.map_search)
         self.wait("搜寻与贡品船选项", Frame.search_tab)
@@ -327,33 +331,56 @@ class TributeLoop:
         def target(frame: Frame) -> Point | None:
             nonlocal location
             location = frame.target_rally(level) if frame.search_header() is None else None
+            if watch:
+                if location:
+                    watch.partial = True  # Even a card lost on the next frame breaks the miss streak.
+                else:
+                    watch.inspect_search(frame)
             return location
         if preview:
             self.wait(f"{level} 级贡品船与红色集结", target, 24)
             self.log("预览已到目标卡片，没点红色/黄色集结，也没消耗体力。")
             return None
-        try:
-            self.step(f"{level} 级贡品船的红色集结（30 体力）", target, timeout=24, stabilize=True)
-        except ObservationTimeout:
-            # The timeout occurred before mouse-down. A search may select
-            # a moving/despawned target. Never recover over an unknown page.
-            if self.io.frame().repair_view() is not None:
-                raise RallyTargetNotFound(f"搜寻后未确认到 {level} 级红色集结，仍在星图，未提交。") from None
-            raise
-        self.wait_for_rally_setup()
-        if check_jump and location:
+        allowed = watch.allowed if watch else None
+        for navigation in range(2):
+            try:
+                if not self.step(f"{level} 级贡品船的红色集结（30 体力）", target,
+                                 timeout=5 if navigation else 24, stabilize=True,
+                                 sample_interval=0.06, before_click=allowed):
+                    return None
+            except ObservationTimeout:
+                if self.io.frame().repair_view() is not None:
+                    raise RallyTargetNotFound(f"搜寻后未确认到 {level} 级红色集结，仍在星图，未提交。") from None
+                raise
+            try:
+                self.wait_for_rally_setup()
+                break
+            except RallySetupNotOpened:
+                # Only the red navigation step may be repeated on a moving card.
+                if navigation or not watch or not watch.allowed() or not target(self.io.frame()):
+                    raise
+                watch.emit("tribute_red_retry")
+        if watch and not watch.select():
+            return None
+        if check_jump or watch:
             from .event_vision import EventView
 
             def checked_button(frame: Frame) -> Point | None:
-                view = EventView(frame)
-                if view.lead_setup() and view.wrong_system():
-                    raise WrongSystem(location)
-                return view.lead_confirm()
+                if check_jump and location:
+                    view = EventView(frame)
+                    if view.lead_setup() and view.wrong_system():
+                        raise WrongSystem(location)
+                    point = view.lead_confirm()
+                else:
+                    point = frame.setup_rally()
+                return watch.confirm(frame, point) if watch else point
 
-            self.step("首舰黄色集结 30 体力", checked_button, stabilize=True, timeout=5)
+            if not self.step("黄色集结 30 体力", checked_button, stabilize=True, timeout=5,
+                             before_click=allowed, sample_interval=0.15):
+                return None
             self.unverified = True
             sent = self.clock()
-            if self.rally_rejected_for_system():
+            if check_jump and location and self.rally_rejected_for_system():
                 raise WrongSystem(location)
             return sent
         self.step("舰队评分页的黄色集结（30 体力）", Frame.setup_rally)
@@ -426,14 +453,36 @@ class TributeLoop:
     def wait_battle_end(self, captain: str, level: int, sent: float, timeout: int, *,
                         repair_already_visible: bool,
                         hunt_retry_minutes: int | None = DEFAULT_HUNT_RETRY_MINUTES,
+                        watch: TributeWatch | None = None,
                         emit: Callable[..., None] = lambda *_args, **_fields: None) -> str:
         """Watch the verified fleet sidebar immediately, and use new mail as a fallback."""
         deadline = sent + timeout
         mail_at = sent + MAIL_FIRST_POLL
+        if watch and not watch.cfg.mail:
+            mail_at = math.inf
         previous = None
         saw_clear_after_submit = False
-        while self.clock() < deadline:
-            view = self.io.frame().repair_view()
+        extended = False
+        while True:
+            frame = self.io.frame()
+            if self.clock() >= deadline:
+                if not watch or not watch.can_wait_for_return():
+                    break
+                emit("tribute_wait_return", elapsed=int(self.clock() - sent))
+                deadline = self.clock() + timeout
+                extended = True
+            if watch:
+                if extended and not watch.allowed():
+                    break
+                source = watch.observe(frame, sent)
+                if source:
+                    return source
+                if watch.departed:
+                    # A wrench can belong to another fleet. Once ship 1 has
+                    # departed, don't let its pending order become a new order.
+                    self.io.pause(0.5)
+                    continue
+            view = frame.repair_view()
             if view is not None and view.button is None:
                 saw_clear_after_submit = True
             point = view.button if view is not None and saw_clear_after_submit and not repair_already_visible else None
@@ -457,7 +506,10 @@ class TributeLoop:
                         emit("hunt_retry_waiting", minutes=hunt_retry_minutes)
                     else:
                         emit("hunt_retry_past_deadline")
-            self.io.pause(min(0.8, max(0, deadline - self.clock())))
+            interval = 0.15 if watch and watch.tracked and self.clock() - sent < 3 else 0.8
+            self.io.pause(min(interval, max(0, deadline - self.clock())))
+        if watch and watch.departed:
+            raise Stop("结算超时：首舰已出发，未确认返航，不会发下一轮。")
         raise Stop("结算超时：没有本轮新维修提示，也没有可确认的新胜利战报。不会发下一轮。")
 
     def repair_fleet(self) -> bool | None:

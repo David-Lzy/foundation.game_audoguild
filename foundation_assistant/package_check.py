@@ -22,6 +22,12 @@ from foundation_assistant.win.admin import REQUIRE_ADMIN_ENV, application_comman
 def _check() -> dict:
     from rapidocr import __file__ as rapidocr_file
 
+    # The live worker imports this lazily. Verify frozen builds contain it
+    # without attaching to or interacting with the game.
+    from foundation_assistant.tribute_rally import TributeWatch
+
+    if not callable(TributeWatch.settle):
+        raise RuntimeError("Missing Tribute settlement handler.")
     model_files = ("PP-OCRv6_det_small.onnx", "PP-OCRv6_rec_small.onnx")
     models = Path(rapidocr_file).parent / "models"
     if not all((models / name).is_file() for name in model_files):
@@ -42,6 +48,17 @@ def _check() -> dict:
             root.update_idletasks()
             if root.title() != title:
                 raise RuntimeError(f"Launcher title did not switch to {choices[index]}.")
+        default_retry = ui._settings().retry_forever
+        if default_retry or "--retry-forever" in ui._settings().arguments():
+            raise RuntimeError("Indefinite retry should default to off.")
+        ui.retry_check.invoke()
+        if not ui._settings().retry_forever or "--retry-forever" not in ui._settings().arguments():
+            raise RuntimeError("Indefinite retry did not reach the Tribute worker.")
+        ui.retry_check.invoke()
+        defaults = ui._settings().tribute
+        if (defaults.retry_minutes != 5 or defaults.first_ship or defaults.recall
+                or not all((defaults.check_idle, defaults.wait_return, defaults.ap_recheck, defaults.mail))):
+            raise RuntimeError("Unexpected Tribute recovery defaults.")
         default_hunt_retry = ui._settings().hunt_retry_minutes
         if default_hunt_retry != 5 or ui.hunt_spin.instate(["disabled"]):
             raise RuntimeError("Hunt retry was not enabled at the default five-minute interval.")
@@ -62,8 +79,11 @@ def _check() -> dict:
         event = ui._settings()
         if "--auto-recall" not in event.arguments():
             raise RuntimeError("Auto recall did not reach the levy worker.")
-        if event.levy.lead_per_hour or not event.retry_forever or not event.auto_deploy:
+        if event.levy.lead_per_hour or event.retry_forever or not event.auto_deploy:
             raise RuntimeError("Unexpected activity defaults.")
+        ui.retry_check.invoke()
+        if "--retry-forever" not in ui._settings().arguments():
+            raise RuntimeError("Indefinite retry did not reach the Levy worker.")
         ui.lead_enabled.set(True)
         ui.lead_limit.set("3")
         default_lead_retry = ui._settings().levy.lead_retry_minutes
@@ -113,6 +133,7 @@ def _check() -> dict:
     env.pop(REQUIRE_ADMIN_ENV, None)
     worker = subprocess.run(application_command([
         "tribute-cycle", "--captain", "Smoke Check", "--level", "3", "--total-rallies", "1", "--strict-count",
+        "--tribute-first", "--tribute-retry-minutes", "7",
     ]), cwd=PROJECT_DIR, env=env, timeout=30, capture_output=True)
     worker.check_returncode()
     if not getattr(sys, "frozen", False) and json.loads(worker.stdout)["mode"] != "plan":
@@ -121,6 +142,8 @@ def _check() -> dict:
                                  cwd=PROJECT_DIR, env=env, timeout=30, capture_output=True, check=True)
 
     return {"languages": choices, "default_language": default_language, "templates": len(templates),
+            "tribute_retry_default_minutes": defaults.retry_minutes,
+            "retry_forever_default": default_retry,
             "hunt_retry_default_minutes": default_hunt_retry, "levy_templates": len(event_templates),
             "levy_plan_exit": levy_worker.returncode, "lead_retry_default_minutes": default_lead_retry,
             "ocr": recognized, "worker_plan_exit": worker.returncode, "artifacts_dir": str(ARTIFACTS_DIR)}

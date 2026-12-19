@@ -74,6 +74,10 @@ class LevyView:
         # Stop before changing fleets or using AP items on any other client.
         if not self.map or not self.find("fleet", (16, 404, 106, 465)):
             return None
+        return self.formation()
+
+    def formation(self) -> str | None:
+        """Language-independent switch icons; the caller verifies the map."""
         if self.find("single", (52, 193, 107, 255), 0.88):
             return "single"
         if self.find("group", (6, 193, 61, 255), 0.88):
@@ -220,7 +224,7 @@ class LevyView:
             return None
         return button.center
 
-    def missing_target(self) -> bool:
+    def missing_target(self, pattern: re.Pattern[str] = MISSING) -> bool:
         """A toast after tapping the event icon, not a timeout or any random chat line."""
         if not self.map:
             return False
@@ -228,11 +232,11 @@ class LevyView:
         banner = self.f.crop((565, 309, 1355, 365))
         edges = np.hstack((banner[:, :54], banner[:, -54:]))
         if np.mean(edges.max(axis=2) < 92) >= 0.81:
-            if MISSING.fullmatch(compact(self.f.line((580, 313, 1340, 359)))):
+            if pattern.fullmatch(compact(self.f.line((580, 313, 1340, 359)))):
                 return True
         # New messages can push the previous toast up. Accept a displaced
         # line only if the complete phrase is centred on a dark strip.
-        for _, hit in self.f._read_labels((565, 185, 1355, 415), lambda t: bool(MISSING.fullmatch(t))):
+        for _, hit in self.f._read_labels((565, 185, 1355, 415), lambda t: bool(pattern.fullmatch(t))):
             if abs(hit.center[0] - 960) > 42 or not 13 <= hit.height <= 49:
                 continue
             area = self.f.crop((hit.x - 22, hit.y, hit.x + hit.width + 22, hit.y + hit.height))

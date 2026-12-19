@@ -8,14 +8,15 @@ from typing import Callable
 
 from .event_actions import EventActions
 from .event_vision import EventView
+from .fleet_control import (
+    RECALL_RECHECK, RECALL_WINDOW, charge_matches, close_station, recall_from_galaxy, select_dispatch,
+)
 from .levy_vision import JOINT_AP, SOLO_AP, LevyView
 from .tribute_cycle import CAPACITY, CycleError, CycleOptions, CycleSummary, Event, repair_event
 from .tribute_loop import InputNotSent, ObservationTimeout, TributeLoop, UnstableControl
 from .tribute_loop_vision import Frame, Point
 
 
-RECALL_WINDOW = 20 * 60
-RECALL_RECHECK = 60
 RECALL_AFTER_TIMEOUTS = 3
 
 
@@ -151,24 +152,7 @@ class LevyRunner:
             valid = v.recall_setup() if recall else v.lead_setup() if lead else v.join_setup()
             return v.selected_dispatch(recall=recall) if valid else None
 
-        selected = None
-
-        def locate(f: Frame) -> Point | None:
-            nonlocal selected
-            v = EventView(f)
-            previous, selected = selected, selection(v)
-            # The game can auto-select while the panel slides in. Restart the
-            # position check on a change; a stable gold frame needs no click.
-            if selected is None or selected != previous:
-                return None
-            return v.dispatch_ship(recall=recall)
-
-        clicked = self.loop.step("选择第一艘旗舰", locate, timeout=4, stabilize=True,
-                                 sample_interval=0.15, before_click=lambda: selected is False and not self._reason())
-        if not clicked:
-            return selected is True and not self._reason()
-        self.loop.wait("选船页首舰金框", lambda f: selection(EventView(f)) or None, 5)
-        return not self._reason()
+        return select_dispatch(self.loop, selection, lambda: not self._reason(), recall=recall)
 
     def _try_joint(self) -> bool:
         """True means reevaluate the map, False permits the lower-priority job."""
@@ -406,15 +390,7 @@ class LevyRunner:
 
     def _leave_recall(self, *, empty: bool = False) -> None:
         """Dismiss only a verified recall panel/menu, never a purchase dialog."""
-        view = LevyView(self.io.frame())
-        if view.recall_setup():
-            self.loop.step("收起召回选船页", lambda f: (460, 470) if LevyView(f).recall_setup() else None)
-            self.loop.wait("召回选船页已收起", lambda f: True if (
-                (v := LevyView(f)).recall_menu() or (not v.recall_setup() and v.map)) else None)
-        if LevyView(self.io.frame()).recall_menu():
-            self.loop.step("收起驻地菜单", lambda f: (390, 200) if LevyView(f).recall_menu() else None)
-        self.loop.wait("未提交召回，返回星图", lambda f: True if (
-            (v := LevyView(f)).map and not v.recall_menu() and not v.recall_setup()) else None)
+        close_station(self.loop)
         if not self._reason():
             self._defer_recall(RECALL_WINDOW if empty else RECALL_RECHECK, empty=empty)
             self._ready()
@@ -467,48 +443,9 @@ class LevyRunner:
         except (ObservationTimeout, InputNotSent, UnstableControl):
             self._retry_search("nebula")
             return
-        self.loop.step("星图蓝色驻地（不是母港）", lambda f: LevyView(f).station(), stabilize=True)
-        # A pan invalidates every point, including the blue locator. Reacquire
-        # the menu or the planet, never derive a recall click from drag distance.
-        for attempt in range(2):
-            if not self.loop.step("驻地蓝色定位标记下的星球", lambda f: LevyView(f).surface(), timeout=16,
-                                  stabilize=True, before_click=lambda: not self._reason()):
-                return
-            page = self.loop.wait("选择目标中的星球或驻地菜单", lambda f:
-                                  "planet" if (v := EventView(f)).planet() else
-                                  "home" if v.recall_menu() or v.home_surface else None)
-            if page == "planet":
-                self.loop.step("星球行（不选玩家）", lambda f: LevyView(f).planet())
-            home = self.loop.wait("驻地信息卡或召回菜单", lambda f:
-                                  v if (v := EventView(f)).recall_menu() or v.home_surface else None)
-            if attempt or not self.actions.pan_home(home):
-                break
-            # Some clients collapse the menu when the map is dragged.
-            after = EventView(self.io.frame())
-            if after.recall_menu() or not after.surface():
-                break
-        menu = self.loop.wait("驻地召回菜单", lambda f: v if (v := LevyView(f)).recall_menu() else None)
-        if menu.recall_menu_empty() or self._reason():
-            self._leave_recall(empty=True)
-            return
-        try:
-            self.loop.step("驻地召回选船页", lambda f: LevyView(f).recall_menu(), stabilize=True)
-            remaining = self.loop.wait("传送舰队选择和剩余次数", lambda f: LevyView(f).recall_remaining(), 6)
-        except (ObservationTimeout, InputNotSent):
-            remaining = None
-        if not remaining or self._reason():
+        remaining = recall_from_galaxy(self.loop, self.actions, lambda: not self._reason())
+        if not remaining:
             self._leave_recall(empty=remaining == 0)
-            return
-        try:
-            sent = self._select_dispatch(recall=True) and self.loop.step(
-                "有剩余次数的单舰召回", lambda f: LevyView(f).recall_confirm(remaining),
-                timeout=4, stabilize=True, before_click=lambda: not self._reason())
-        except (ObservationTimeout, InputNotSent):
-            # No submission. A changed count or unverified button must not
-            # lead to a charge.
-            sent = False
-        if not sent:
-            self._leave_recall(empty=LevyView(self.io.frame()).recall_remaining() == 0)
             return
         self.recalls += 1
         now = self.clock()
@@ -655,7 +592,7 @@ class LevyRunner:
             if (short_return or previous is not None) and not self._idle_after_return(require_wrench=short_return):
                 break
             recovered = math.ceil((self.ap_checked - before_time) / 180)
-            matches = max(1, cost - recovered) <= self.ap - after <= cost
+            matches = charge_matches(self.ap, after, cost, recovered)
             if matches and not short_return:
                 return after, "round_confirmed"  # Also covers a delayed debit.
             if previous is not None:

@@ -19,7 +19,7 @@ from foundation_assistant.paths import PROJECT_DIR, RUNS_DIR
 from foundation_assistant.tribute_cycle import (
     DEFAULT_BATCH, DEFAULT_HUNT_RETRY_MINUTES, DEFAULT_LEAD_RETRY_MINUTES, DEFAULT_TIMEOUT, MAX_BATCH,
     MAX_HUNT_RETRY_MINUTES, MAX_LEADS_PER_HOUR, MAX_LEAD_RETRY_MINUTES, MAX_TOTAL_RALLIES, MIN_RESULT_TIMEOUT,
-    CycleError, CycleOptions, LevyOptions,
+    DEFAULT_RETRY_FOREVER, DEFAULT_TRIBUTE_RETRY_MINUTES, CycleError, CycleOptions, LevyOptions, TributeOptions,
 )
 from foundation_assistant.win.admin import application_command, is_user_admin, run_as_admin_and_wait
 from foundation_assistant.win.window import ensure_dpi_awareness
@@ -27,7 +27,7 @@ from foundation_assistant.win.window import ensure_dpi_awareness
 
 TEXT = {
     "title": ("贡品船循环", "Tribute Vessel Loop"),
-    "tagline": ("1080p 星图 · 补体力 · 集结 · 核对战报", "1080p star map · refill AP · rally · verify the report"),
+    "tagline": ("1080p 星图 · 补体力 · 集结 · 核对结算", "1080p star map · refill AP · rally · verify outcome"),
     "language": ("启动器语言", "Launcher language"),
     "settings": ("运行参数", "Run settings"),
     "activity": ("任务", "Activity"),
@@ -46,8 +46,38 @@ TEXT = {
     "invalid_lead_retry_minutes": ("主动集结失败等待时间请填 1–1440 的整数（分钟）。",
                                    "Enter a retry interval from 1 to 1440 whole minutes."),
     "auto_deploy": ("提示时一键上阵（首舰）", "Auto-deploy on prompt (ship 1)"),
-    "retry_forever": ("异常时无限重试", "Retry navigation indefinitely"),
+    "retry_forever": ("无限尝试模式（默认关）", "Retry indefinitely (opt-in)"),
+    "retry_enabled": ("无限尝试已开启", "Retries enabled"),
     "tribute_jump": ("跨星区时自动跃迁（繁中，独立首舰）", "Jump across systems (Traditional Chinese, ship 1)"),
+    "tribute_controls": ("集结与恢复…", "Rally options…"),
+    "tribute_idle": ("检查首舰，忙碌时等待空闲", "Wait if the selected first ship is busy"),
+    "tribute_first": ("固定使用第一艘旗舰（独立操作）", "Use ship 1 only (independent mode)"),
+    "tribute_retry": ("确认集结未成且未扣费后重试", "Retry verified no-charge cancellations"),
+    "tribute_delay": ("等待分钟", "Delay (min)"),
+    "tribute_wait": ("出发后超时继续等返航（需开启无限尝试模式）", "Keep watching a deployed ship past timeout (requires retries)"),
+    "tribute_ap": ("体力变化异常时多次复核", "Recheck unexpected AP changes"),
+    "tribute_mail": ("用本轮胜利战报辅助确认", "Use fresh victory mail as fallback"),
+    "tribute_recall": ("连续 3 次明确提示无目标后召回首舰（繁中）", "Recall after 3 explicit no-target notices (Traditional Chinese)"),
+    "tribute_hint": ("跃迁或召回会固定使用独立首舰。召回消耗传送次数，每 20 分钟最多 2 次。仅搜索超时或要求更高级星系不会召回。",
+                     "Jump or recall requires ship 1 in independent mode. Recall uses up to 2 teleports per 20 min. Timeouts and higher-system requirements do not trigger it."),
+    "apply": ("应用", "Apply"),
+    "cancel": ("取消", "Cancel"),
+    "invalid_tribute_retry": ("贡品船失败等待请填 1–1440 的整数（分钟）。", "Enter 1–1440 whole minutes for Tribute retries."),
+    "tribute_plan": ("集结未成：等 {minutes} 分钟重试。", "Verified cancellation: retry in {minutes} min."),
+    "tribute_retry_off": ("集结未成时停止。", "Stop on a verified cancellation."),
+    "tribute_mail_off": ("不查邮件。", "Mail fallback off."),
+    "tribute_refresh_ap": ("等待结束，重读集结前体力。", "Wait over. Refreshing pre-rally AP."),
+    "tribute_red_retry": ("目标卡仍在，重新定位并打开集结设置。", "Target still visible. Reopening setup, not resubmitting."),
+    "tribute_departed": ("已看到首舰出发，等待返航。", "Ship 1 departed. Waiting for return."),
+    "tribute_verify_return": ("返航后首舰状态变化，等待稳定并复核体力，不重发。",
+                              "Ship 1 status changed after return. Waiting and rechecking AP, not resubmitting."),
+    "tribute_wait_return": ("本轮已过 {elapsed} 秒，继续等首舰返航，不重发。", "Still watching ship 1 after {elapsed}s. No repeat order."),
+    "tribute_check_ap": ("体力 {ap_before} → {ap}，{delay} 秒后复核。", "AP {ap_before} → {ap}. Rechecking in {delay}s."),
+    "tribute_cooldown": ("已核实集结未成，{minutes} 分钟后重新搜寻。", "Verified cancellation. New search in {minutes} min."),
+    "tribute_not_formed": ("集结未成，未计次，已停止。", "Rally did not form. Stopped without counting it."),
+    "tribute_ap_uncertain": ("无法核对本轮体力消耗，未计次，不重发。", "Could not reconcile AP. No credit or repeat order."),
+    "flagship_return": ("已核对首舰返航和体力，累计 {rallies} 次。", "Ship 1 returned and AP verified. Total: {rallies}."),
+    "tribute_miss": ("贡品船明确提示无目标（{misses}/3）。", "Explicit no-target notice ({misses}/3)."),
     "auto_retry": ("第 {attempt} 次恢复：{delay} 秒后重查画面，未确认的出击不重发。",
                    "Recovery #{attempt}: rechecking in {delay}s. No unverified orders will be replayed."),
     "retry_resumed": ("已回到星图，复核体力后继续。", "Map verified. Rechecking AP to resume."),
@@ -155,8 +185,8 @@ TEXT = {
     "launcher": ("游戏启动器（选填）", "Game launcher (optional)"),
     "browse": ("浏览…", "Browse…"),
     "exe": ("可执行文件", "Executables"),
-    "flow": ("体力低于 300 才补；新扳手或胜利战报确认结束。巡猎重查不延长超时。",
-             "Refills below 300 AP. A new wrench or win report ends the wait; retries never extend the timeout."),
+    "flow": ("每批体力低于 300 才补。根据返航、新扳手或战报核对本轮，确认体力消耗后计次。",
+             "Refill below 300 AP per batch. Check return, new wrench or report, then verify AP before counting."),
     "controls": ("启动器保留并更新日志。游戏会自动拉回前台，运行时别操作键鼠。F9 收尾；F8 急停（体力可能仍满）。",
                  "This window shows live logs. The game returns to the foreground; avoid using the mouse or keyboard. F9: finish. F8: stop."),
     "warning": ("请先打完已有集结并回到星图。支持繁中或英文游戏；只用已有道具，不购买。",
@@ -237,7 +267,7 @@ TEXT = {
     "repair_unconfirmed": ("已回到星图，本次维修未确认，不计维修次数，继续任务。",
                            "Back on the map. Repair unconfirmed; continuing without counting it."),
     "batch_done": ("已完成 {batches} 批。", "Completed {batches} batches."),
-    "count_reached": ("已完成设定的 {target} 次集结，不再开启新批次。", "Reached {target} rallies; no more batches will start."),
+    "count_reached": ("已达到 {target} 次上限，不再开启新批次。", "Reached the limit of {target}; no more batches will start."),
     "count_limit_full_ap": ("已完成 {rallies} 次并按次数上限停止，体力仍满：{ap}/{capacity}。没有补打。",
                             "Stopped at the limit of {rallies}. AP is still full: {ap}/{capacity}. No extra runs."),
     "finishing": ("进入收尾，不再补体力。", "Finishing without refilling."),
@@ -256,8 +286,8 @@ def tr(lang: str, key: str, **fields: object) -> str:
 def params(*, captain: str, level: str, batch: str, mode: str, hours: str, timeout: str, launch: str,
            repair_after_rally: bool = True, total_rallies: str = "", strict_count: bool = False,
            hunt_retry: bool = True, hunt_interval: str = str(DEFAULT_HUNT_RETRY_MINUTES),
-           levy: LevyOptions | None = None, retry_forever: bool = True, auto_deploy: bool = True,
-           tribute_jump: bool = False) -> CycleOptions:
+           levy: LevyOptions | None = None, retry_forever: bool = DEFAULT_RETRY_FOREVER, auto_deploy: bool = True,
+           tribute_jump: bool = False, tribute: TributeOptions = TributeOptions()) -> CycleOptions:
     if levy is not None:
         captain, level, batch, hunt_retry = "", "30", str(DEFAULT_BATCH), False
     numbers: list[int] = []
@@ -275,14 +305,15 @@ def params(*, captain: str, level: str, batch: str, mode: str, hours: str, timeo
     except ValueError as exc:
         raise CycleError("invalid_total_rallies") from exc
     try:
-        retry_minutes = int(hunt_interval) if hunt_retry else None
+        retry_minutes = int(hunt_interval) if hunt_retry and tribute.mail else None
     except ValueError as exc:
         raise CycleError("invalid_hunt_retry_minutes") from exc
     return CycleOptions(captain, numbers[0], numbers[1], duration, numbers[2],
                         Path(launch.strip()) if launch.strip() else None, repair_after_rally,
                         total_rallies=total, strict_count=strict_count and total is not None,
                         hunt_retry_minutes=retry_minutes, levy=levy, retry_forever=retry_forever,
-                        auto_deploy=auto_deploy, tribute_jump=tribute_jump and levy is None)
+                        auto_deploy=auto_deploy, tribute_jump=tribute_jump and levy is None,
+                        tribute=tribute if levy is None else TributeOptions())
 
 
 def _worker(args: list[str], done: SimpleQueue) -> None:
@@ -336,8 +367,9 @@ class TributeUI:
         self.lead_limit = tk.StringVar(value="2")
         self.lead_retry_minutes = tk.StringVar(value=str(DEFAULT_LEAD_RETRY_MINUTES))
         self.auto_deploy = tk.BooleanVar(value=True)
-        self.retry_forever = tk.BooleanVar(value=True)
+        self.retry_forever = tk.BooleanVar(value=DEFAULT_RETRY_FOREVER)
         self.tribute_jump = tk.BooleanVar(value=False)
+        self.tribute_options = TributeOptions()
         self._build()
         self.hunt_retry.trace_add("write", self._hunt_controls)
         self.levy_solo.trace_add("write", self._levy_controls)
@@ -476,10 +508,14 @@ class TributeUI:
         jump = self.local(ttk.Checkbutton(form, variable=self.tribute_jump), "tribute_jump")
         jump.grid(row=10, column=1, columnspan=3, sticky="w", pady=2)
         self.tribute_fields.append(jump)
+        self.rally_options = self.local(ttk.Button(form, command=self._rally_options), "tribute_controls")
+        self.rally_options.grid(row=10, column=0, sticky="w")
+        self.tribute_fields.append(self.rally_options)
         recovery = ttk.Frame(form)
         recovery.grid(row=11, column=1, columnspan=3, sticky="w", pady=2)
         self.local(ttk.Checkbutton(recovery, variable=self.auto_deploy), "auto_deploy").grid(row=0, column=0)
-        self.local(ttk.Checkbutton(recovery, variable=self.retry_forever), "retry_forever").grid(row=0, column=1, padx=(14, 0))
+        self.retry_check = self.local(ttk.Checkbutton(recovery, variable=self.retry_forever), "retry_forever")
+        self.retry_check.grid(row=0, column=1, padx=(14, 0))
 
         for row, key in enumerate(("flow", "controls", "warning"), start=1):
             style_name = "Focus.TLabel" if key == "controls" else "Tip.TLabel"
@@ -564,7 +600,69 @@ class TributeUI:
             self.count_check.grid_remove()
 
     def _hunt_controls(self, *_args) -> None:
-        self.hunt_spin.state(["disabled" if self.running or not self.hunt_retry.get() else "!disabled"])
+        disabled = self.running or not self.tribute_options.mail
+        self.hunt_check.state(["disabled" if disabled else "!disabled"])
+        self.hunt_spin.state(["disabled" if disabled or not self.hunt_retry.get() else "!disabled"])
+
+    def _rally_options(self) -> None:
+        if self.running:
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title(tr(self.lang, "tribute_controls").rstrip("…"))
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=18)
+        panel.grid()
+        cfg = self.tribute_options
+
+        def checkbox(row, key, default):
+            value = tk.BooleanVar(dialog, value=default)
+            ttk.Checkbutton(panel, text=tr(self.lang, key), variable=value).grid(
+                row=row, column=0, columnspan=1 if key == "tribute_retry" else 2, sticky="w", pady=5)
+            return value
+
+        idle = checkbox(0, "tribute_idle", cfg.check_idle)
+        first = checkbox(1, "tribute_first", cfg.first_ship)
+        retry = checkbox(2, "tribute_retry", cfg.retry_minutes is not None)
+        delay = tk.StringVar(dialog, value=str(cfg.retry_minutes or DEFAULT_TRIBUTE_RETRY_MINUTES))
+        controls = ttk.Frame(panel)
+        controls.grid(row=2, column=1, sticky="w", padx=(14, 0))
+        ttk.Label(controls, text=tr(self.lang, "tribute_delay")).grid(row=0, column=0)
+        spin = ttk.Spinbox(controls, width=5, from_=1, to=1440, textvariable=delay)
+        spin.grid(row=0, column=1, padx=(6, 0))
+        wait = checkbox(3, "tribute_wait", cfg.wait_return)
+        recheck = checkbox(4, "tribute_ap", cfg.ap_recheck)
+        mail = checkbox(5, "tribute_mail", cfg.mail)
+        recall = checkbox(6, "tribute_recall", cfg.recall)
+        ttk.Label(panel, text=tr(self.lang, "tribute_hint"), wraplength=490, style="Tip.TLabel").grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        error = ttk.Label(panel, foreground="#a02727")
+        error.grid(row=8, column=0, columnspan=2, sticky="w")
+
+        def sync(*_):
+            spin.state(["!disabled" if retry.get() else "disabled"])
+
+        def apply():
+            try:
+                minutes = int(delay.get()) if retry.get() else None
+                self.tribute_options = TributeOptions(idle.get(), first.get(), minutes, wait.get(),
+                                                       recheck.get(), mail.get(), recall.get())
+            except (ValueError, CycleError):
+                error.configure(text=tr(self.lang, "invalid_tribute_retry"))
+                return
+            dialog.destroy()
+            self._hunt_controls()
+            self.validate()
+
+        retry.trace_add("write", sync)
+        sync()
+        buttons = ttk.Frame(panel)
+        buttons.grid(row=9, column=0, columnspan=2, sticky="e", pady=(6, 0))
+        ttk.Button(buttons, text=tr(self.lang, "cancel"), command=dialog.destroy).grid(row=0, column=0)
+        ttk.Button(buttons, text=tr(self.lang, "apply"), command=apply, style="Go.TButton").grid(
+            row=0, column=1, padx=(8, 0))
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        dialog.grab_set()
 
     def _run_controls(self) -> None:
         state = ["disabled" if self.running else "!disabled"]
@@ -611,7 +709,8 @@ class TributeUI:
                       repair_after_rally=self.repair_after_rally.get(), total_rallies=self.total_rallies.get(),
                       strict_count=self.strict_count.get(), hunt_retry=self.hunt_retry.get(),
                       hunt_interval=self.hunt_interval.get(), levy=levy, retry_forever=self.retry_forever.get(),
-                      auto_deploy=self.auto_deploy.get(), tribute_jump=self.tribute_jump.get())
+                      auto_deploy=self.auto_deploy.get(), tribute_jump=self.tribute_jump.get(),
+                      tribute=self.tribute_options)
 
     def _status(self, key: str, **fields: object) -> None:
         self.status = (key, fields)
@@ -635,6 +734,8 @@ class TributeUI:
                 fields["duration"] = tr(self.lang, duration_key, target=total)
             else:
                 fields["duration"] = tr(self.lang, "continuous") if hours is None else tr(self.lang, "duration_hours", hours=f"{hours:g}")
+            if fields.pop("retry_forever", False):
+                fields["duration"] += " · " + tr(self.lang, "retry_enabled")
             if key == "levy_plan":
                 cfg = fields.pop("levy")
                 if cfg.lead_per_hour:
@@ -650,7 +751,11 @@ class TributeUI:
                               refill=tr(self.lang, "levy_on" if cfg.auto_refill else "levy_off"))
             else:
                 retry = fields.pop("hunt_retry_minutes")
-                fields["hunt_plan"] = tr(self.lang, "plan_hunt_off" if retry is None else "plan_hunt_on", minutes=retry)
+                tribute = fields.pop("tribute")
+                mail = "tribute_mail_off" if not tribute.mail else "plan_hunt_off" if retry is None else "plan_hunt_on"
+                plan = "tribute_plan" if tribute.retry_minutes is not None else "tribute_retry_off"
+                fields["hunt_plan"] = tr(self.lang, mail, minutes=retry) + " " + tr(
+                    self.lang, plan, minutes=tribute.retry_minutes)
         if key == "running_event":
             fields["message"] = self._event_text(fields.pop("row")) or tr(self.lang, "preparing")
         self.status_text.configure(text=tr(self.lang, key, **fields))
@@ -663,7 +768,8 @@ class TributeUI:
         else:
             self._status("levy_plan" if cfg.levy else "plan_result", level=cfg.level, batch=cfg.batch_size,
                          hours=cfg.hours, total_rallies=cfg.total_rallies, strict_count=cfg.strict_count,
-                         hunt_retry_minutes=cfg.hunt_retry_minutes, levy=cfg.levy)
+                         hunt_retry_minutes=cfg.hunt_retry_minutes, levy=cfg.levy, tribute=cfg.tribute,
+                         retry_forever=cfg.retry_forever)
 
     def run(self) -> None:
         if self.running:
@@ -717,7 +823,9 @@ class TributeUI:
         row = {"led": 0} | row
         kind = row.get("event")
         key = row.get("code", "runtime_stop") if kind == "stopped" else kind
-        if kind == "round_confirmed" and row.get("completion") in ("repair_icon", "victory_mail"):
+        if kind == "preparing" and row.get("retry_forever"):
+            return tr(self.lang, "retry_enabled") + " · " + tr(self.lang, "preparing")
+        if kind == "round_confirmed" and row.get("completion") in ("repair_icon", "victory_mail", "flagship_return"):
             key = row["completion"]
         if kind == "round_submitted" and row.get("activity") in ("solo", "joint", "lead"):
             key = "levy_submit_" + row["activity"]

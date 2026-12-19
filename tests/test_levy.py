@@ -487,7 +487,7 @@ def test_recall_pans_clipped_home_then_reacquires_menu(collapsed):
 
 
 def test_hidden_joint_hud_pans_once_without_repeating_join():
-    game = Replay(home_card(), points=(150,))
+    game = Replay(home_card(), points=(150,), retry_forever=True)
     gestures = []
 
     def drag(start, end):
@@ -836,7 +836,7 @@ def test_no_short_return_credit_without_all_evidence(case):
 def test_joint_can_return_after_480_seconds_without_a_second_submission():
     game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
                   ((1219, 333), Scene().dispatch()), ((755, 861), Scene().star_map(busy=True)),
-                  points=(226, 199, 199), result_timeout=480)
+                  points=(226, 199, 199), result_timeout=480, retry_forever=True)
     original_pause = game.pause
     idle = Scene().star_map()
 

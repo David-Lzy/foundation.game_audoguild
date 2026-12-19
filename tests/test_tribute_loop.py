@@ -159,7 +159,7 @@ def test_can_drag_down_towards_lower_level(monkeypatch):
 def test_out_of_range_level_never_searches(monkeypatch):
     io = MockDesktop(monkeypatch)
     io.level_stuck = True
-    with pytest.raises(mod.Stop, match="无法调到 3"):
+    with pytest.raises(mod.UnstableControl, match="无法调到 3"):
         io.session().start(3, preview=False)
     assert (960, 912) not in io.clicks
 

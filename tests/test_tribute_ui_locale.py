@@ -111,6 +111,46 @@ def test_hunt_retry_check_interval_preview_and_worker_arguments(root):
     assert not app.hunt_check.instate(["disabled"]) and app.hunt_spin.instate(["disabled"])
 
 
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_tribute_recovery_dialog_and_worker_arguments(root, index):
+    app = ui.TributeUI(root, captain="Test captain", english=True)
+    app.lang_box.current(index)
+    app._language()
+    app.rally_options.invoke()
+    dialog = next(w for w in root.winfo_children() if isinstance(w, ui.tk.Toplevel))
+    assert dialog.title() == ui.tr(app.lang, "tribute_controls").rstrip("…")
+    panel = dialog.winfo_children()[0]
+
+    def control(row, column=0):
+        return panel.grid_slaves(row=row, column=column)[0]
+
+    spin = control(2, 1).grid_slaves(row=0, column=1)[0]
+    apply = control(9).grid_slaves(row=0, column=1)[0]
+    assert spin.get() == "5" and not control(6).instate(["selected"])
+    control(2).invoke()
+    assert spin.instate(["disabled"])
+    control(2).invoke()
+    control(1).invoke()
+    control(5).invoke()
+    control(6).invoke()
+    spin.set("0")
+    apply.invoke()
+    assert control(8)["text"] and app.tribute_options == ui.TributeOptions()
+    spin.set("7")
+    apply.invoke()
+    assert not dialog.winfo_exists() and app.hunt_check.instate(["disabled"])
+    args = app._settings().arguments()
+    assert args[args.index("--tribute-retry-minutes") + 1] == "7"
+    assert {"--tribute-first", "--no-tribute-mail", "--tribute-recall"}.issubset(args)
+    app.activity.set("levy")
+    assert not any("tribute-" in arg for arg in app._settings().arguments())
+    app.activity.set("tribute")
+    assert app._settings().arguments() == args
+    app.running = True
+    app._run_controls()
+    assert app.rally_options.instate(["disabled"])
+
+
 def test_levy_ui_preserves_tribute_and_only_passes_active_options(root):
     app = ui.TributeUI(root, captain="Test captain", english=True)
     saved = app._settings()
@@ -157,9 +197,21 @@ def test_levy_ui_preserves_tribute_and_only_passes_active_options(root):
 
 def test_active_rallies_opt_in_limit_and_shared_navigation_controls(root):
     app = ui.TributeUI(root, captain="Test captain", english=True)
+    assert not app._settings().retry_forever and "--retry-forever" not in app._settings().arguments()
     app.activity.set("levy")
     assert app.lead_spin.instate(["disabled"])
+    assert not app._settings().retry_forever
+    app.retry_check.invoke()
     assert app._settings().auto_deploy and app._settings().retry_forever
+    assert "--retry-forever" in app._settings().arguments()
+    app.validate()
+    assert "Retries enabled" in app.status_text["text"]
+    app.activity.set("tribute")
+    assert "--retry-forever" in app._settings().arguments()
+    app.validate()
+    assert "Retries enabled" in app.status_text["text"]
+    assert "Retries enabled" in app._event_text(dict(event="preparing", retry_forever=True))
+    app.activity.set("levy")
     app.lead_enabled.set(True)
     assert not app.lead_spin.instate(["disabled"])
     app.levy_solo.set(False)
@@ -169,7 +221,7 @@ def test_active_rallies_opt_in_limit_and_shared_navigation_controls(root):
         app.validate()
         assert "1" in app.status_text["text"] and "60" in app.status_text["text"]
     app.lead_limit.set("7")
-    app.retry_forever.set(False)
+    app.retry_check.invoke()
     app.auto_deploy.set(False)
     app.tribute_jump.set(True)
     for index in range(3):
