@@ -162,6 +162,36 @@ def test_input_change_after_capture_rejects_the_point_before_moving(monkeypatch)
     assert not host.inputs
 
 
+@pytest.mark.parametrize("change", ["foreground", "input", "modifier", "escape", "stop"])
+def test_esc_rejects_stale_input_without_reactivating(monkeypatch, change):
+    host = TestHost(monkeypatch)
+    desktop = host.desktop()
+    monkeypatch.setattr(mod.win32api, "keybd_event", lambda *args: host.inputs.append(args))
+    desktop.frame()
+    if change == "foreground":
+        host.fg = 50
+    elif change == "input":
+        host.last_input += 1
+    else:
+        host.keys.add({"modifier": mod.win32con.VK_MENU, "escape": mod.win32con.VK_ESCAPE,
+                       "stop": mod.win32con.VK_F8}[change])
+    with pytest.raises(Stop if change == "stop" else RetryBeforeInput):
+        desktop.escape()
+    assert not host.attempts and not host.inputs
+
+
+def test_esc_requires_a_fresh_capture_and_releases_the_key(monkeypatch):
+    host = TestHost(monkeypatch)
+    desktop = host.desktop()
+    monkeypatch.setattr(mod.win32api, "keybd_event", lambda key, _, flags, __: host.inputs.append((key, flags)))
+    desktop.frame()
+    desktop.escape()
+    with pytest.raises(RetryBeforeInput):
+        desktop.escape()
+    assert host.inputs == [(mod.win32con.VK_ESCAPE, 0), (mod.win32con.VK_ESCAPE, mod.win32con.KEYEVENTF_KEYUP)]
+    assert not host.attempts
+
+
 def test_mid_gesture_focus_loss_releases_and_never_replays_or_refocuses(monkeypatch):
     host = TestHost(monkeypatch)
     desktop = host.desktop()

@@ -243,9 +243,55 @@ def test_already_full_refill_does_not_click_plus_or_potions(monkeypatch):
 def test_refill_no_matching_first_row_never_falls_back_to_purchase(monkeypatch):
     io = MockDesktop(monkeypatch)
     io.bulk = False
-    with pytest.raises(mod.Stop, match="没用药水"):
+    with pytest.raises(mod.ObservationTimeout, match="没用药水"):
         io.session().refill(preview=False)
     assert io.clicks == [(44, 45), (1180, 677)]
+
+
+@pytest.mark.parametrize("threshold", [None, 30])
+def test_refill_waits_for_two_stable_frames_for_both_modes(monkeypatch, threshold):
+    io = MockDesktop(monkeypatch)
+    io.ap = 22
+    original = MockFrame.refill
+    samples = []
+
+    def loading(frame):
+        if frame.state == "refill" and not io.clicks.count((1004, 405)):
+            samples.append(io.now)
+            io.bulk = len(samples) in (2, 4, 5)
+        return original(frame)
+
+    monkeypatch.setattr(MockFrame, "refill", loading)
+    assert io.session().refill(preview=False, only_if_below=threshold)
+    assert len(samples) == 5 and io.clicks.count((1004, 405)) == 1
+    assert io.state == "map" and io.ap == 300
+
+
+def test_refill_timeout_after_click_is_not_retryable(monkeypatch):
+    from foundation_assistant.tribute_cycle import CycleLoop, CycleOptions
+
+    io = MockDesktop(monkeypatch)
+    io.fill_to = 121
+    loop = CycleLoop(io, lambda *a, **kw: None, CycleOptions("Captain", retry_forever=True), clock=lambda: io.now)
+    with pytest.raises(mod.ObservationTimeout) as exc:
+        loop.refill(preview=False)
+    assert loop.unverified
+    with pytest.raises(mod.ObservationTimeout):
+        loop.recover(exc.value)
+    assert io.clicks.count((1004, 405)) == 1 and loop.failures == 0
+
+
+def test_cycle_restarts_from_leftover_refill_by_dismissing_without_using(monkeypatch):
+    from types import SimpleNamespace
+    from foundation_assistant.tribute_cycle import CycleLoop, CycleOptions
+
+    io = MockDesktop(monkeypatch)
+    monkeypatch.setattr("foundation_assistant.tribute_cycle.Frame", MockFrame)
+    io.state = "refill"
+    loop = CycleLoop(io, lambda *a, **kw: None, CycleOptions("Captain"), clock=lambda: io.now)
+    runner = SimpleNamespace(_reason=lambda: None, run=lambda **kw: io.state)
+    assert loop.execute(runner) == "map"
+    assert io.clicks == [(1196, 195), (1290, 201)]
 
 
 def test_refill_no_verified_full_capacity_does_not_repeat(monkeypatch):

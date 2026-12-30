@@ -270,6 +270,30 @@ def test_english_target_rally_reads_digits_without_misreading_lvl_prefix():
     assert card("12").target_rally(12) == (1299, 935)
 
 
+@pytest.mark.parametrize(("item", "button", "quantity", "expected"), [
+    ("行動藥水", "使用", "× 3", (1006, 410)),
+    ("行動藥水", "使用", "× 28", (1006, 410)),
+    ("其他藥水", "使用", "× 3", None),
+    ("行動藥水", "購買", "× 3", None),
+    ("行動藥水", "使用", "500", None),
+    ("行動藥水", "使用", "× 0", None),
+    ("行動藥水", "使用", "", None),
+])
+def test_refill_restyled_first_row_requires_exact_ocr_and_quantity(item, button, quantity, expected):
+    # New dark item name and gold Use button: no legacy row templates.
+    # Coordinates are relative to the 1080p client, not the desktop.
+    frame = PanelReplay(get_profile().templates_dir, [
+        ("22/300", (831, 310, 892, 326)), (item, (804, 401, 895, 423)),
+        (quantity, (986, 400, 1023, 417)), (button, (1108, 421, 1153, 444)),
+        ("行動藥水", (804, 518, 895, 540)), ("× 2", (986, 517, 1023, 534)),
+        ("使用", (1108, 538, 1153, 561)), ("購買", (1108, 762, 1153, 781)),
+    ], templates=[("tribute_loop/refill_title", (896, 182)), ("tribute_loop/refill_close", (1173, 176))])
+    assert frame.refill() == ((22, 300), (1197, 200), expected)
+    assert TributeLoop._refill_candidate(frame, 300, 30) == expected
+    assert TributeLoop._refill_candidate(frame, 300, 10) is None
+    assert TributeLoop._refill_candidate(frame, 200, 30) is None
+
+
 def test_english_refill_only_accepts_the_first_owned_potion_bulk_control():
     probe = EnglishRunReplay()
     assert probe.refill().refill()[2] == (1007, 409)

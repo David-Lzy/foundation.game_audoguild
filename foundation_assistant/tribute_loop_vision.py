@@ -463,12 +463,17 @@ class Frame:
             label = self._label(offset(title.center, (-184, 175, -18, 236)), "appotion", "actionpotion")
             use = self._label(offset(title.center, (115, 187, 244, 267)), "use")
         else:
-            label = self.match("refill_potion", offset(title.center, (-184, 183, -50, 260)), 0.89)
-            use = self.match("refill_use", offset(title.center, (129, 195, 223, 264)), 0.89)
+            # The newer client draws a larger, darker item name and a yellow
+            # Use button. Keep the original templates; allow exact OCR only
+            # in the corresponding first-row cells, never the purchase row.
+            label = (self.match("refill_potion", offset(title.center, (-184, 183, -50, 260)), 0.89)
+                     or compact(self.line(offset(title.center, (-180, 183, -38, 233)))) == "行動藥水")
+            use = (self.match("refill_use", offset(title.center, (129, 195, 223, 264)), 0.89)
+                   or compact(self.line(offset(title.center, (110, 195, 238, 267)))) == "使用")
         bulk = None
         if label and use:
             # Only the left-of-Use recommended-quantity control in row one.
-            quantity = compact(self.line((x + 15, y + 194, x + 84, y + 226)))
+            quantity = compact(self.line((x + 8, y + 185, x + 84, y + 225)))
             if re.fullmatch(r"[×x*][1-9][0-9]{0,2}", quantity):
                 bulk = (x + 47, y + 209)
         return points, close.center, bulk

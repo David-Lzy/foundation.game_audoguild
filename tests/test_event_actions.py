@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from foundation_assistant.event_vision import EventView
+from foundation_assistant.fleet_control import leave_joint_setup
 from foundation_assistant.tribute_cycle import (
     CycleError, CycleLoop, CycleOptions, CycleRunner, LevyOptions, LiveCycleGame,
 )
@@ -411,6 +412,70 @@ def test_recovery_unknown_screen_passive_wait_and_deadline():
         loop.recover(ObservationTimeout("unknown"))
     assert [r["delay"] for r in replay.records] == [2, 4, 8, 15, 15]
     assert replay.now == 30 and not replay.clicks
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_stale_join_recovery_resumes_only_from_map(startup):
+    stale = Scene().dispatch(timer="00:46")
+    stale.bgr[5:69, 1730:1904] = 0
+    replay = Replay(stale, ("esc", Scene().star_map()))
+    cfg = CycleOptions("", levy=LevyOptions(), retry_forever=True)
+    loop = CycleLoop(replay, replay.emit, cfg, clock=lambda: replay.now)
+    if startup:
+        runner = SimpleNamespace(_reason=lambda: "", run=lambda resume: not resume and replay.frame().map_search())
+        assert loop.execute(runner)
+    else:
+        loop.recover(ObservationTimeout("navigation"))
+        assert replay.events == ["auto_retry", "levy_join_escape", "retry_resumed"]
+        assert replay.records[0]["observation"] == "navigation"
+    assert replay.escapes == 1 and not replay.steps and not replay.clicks
+    assert "round_submitted" not in replay.events and replay.frame().repair_view()
+
+
+@pytest.mark.parametrize("next_page", ["unknown", "map", "list"])
+def test_joint_panel_must_still_be_present_for_esc(next_page):
+    target = {"unknown": Scene(), "map": Scene().star_map(), "list": Scene().war()}[next_page]
+    replay = Replay(Scene().dispatch(), ("idle", target))
+    if next_page == "unknown":
+        with pytest.raises(ObservationTimeout):
+            leave_joint_setup(replay.loop, replay.emit)
+    else:
+        if next_page == "list":
+            replay.steps.append(((607, 36), Scene().star_map()))
+        leave_joint_setup(replay.loop, replay.emit)
+        assert replay.frame().repair_view()
+    assert replay.escapes == 0 and not replay.steps
+
+
+def test_esc_does_not_repeat_if_the_next_screen_is_unknown():
+    replay = Replay(Scene().dispatch(), ("esc", Scene()))
+    with pytest.raises(ObservationTimeout):
+        leave_joint_setup(replay.loop, replay.emit)
+    assert replay.escapes == 1 and not replay.clicks and replay.events == ["levy_join_escape"]
+
+
+@pytest.mark.parametrize("page", [Scene, setup, lambda: Scene().dispatch(recall=True),
+                                  lambda: Scene().star_map().dispatch()])
+def test_never_press_esc_on_other_pages(page):
+    replay = Replay(page())
+    assert not EventView(replay.frame()).join_panel()
+    if not replay.frame().repair_view():
+        with pytest.raises(ObservationTimeout):
+            leave_joint_setup(replay.loop, replay.emit)
+    assert not replay.escapes and not replay.clicks
+
+
+def test_pending_join_is_observed_without_esc_even_during_read_recovery():
+    replay = Replay(Scene().dispatch())
+    cfg = CycleOptions("", levy=LevyOptions(), retry_forever=True)
+    loop = CycleLoop(replay, replay.emit, cfg, clock=lambda: replay.now)
+    loop.emit("round_submitted")
+    loop.stopping = lambda: replay.now >= 5
+    with pytest.raises(Stop):
+        leave_joint_setup(loop, replay.emit)
+    with pytest.raises(ObservationTimeout):
+        loop.recover(ObservationTimeout("profile"), reading_only=True)
+    assert loop.unverified and not replay.escapes and not replay.clicks
 
 
 def test_unsettled_read_retries_only_the_read_not_the_action(monkeypatch):

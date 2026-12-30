@@ -172,6 +172,15 @@ def _click_with_window_message(window: GameWindow, client_x: int, client_y: int,
         raise OSError(f"PostMessage WM_LBUTTONUP failed for client ({client_x}, {client_y})")
 
 
+def tap_key(vk: int, pause: float) -> None:
+    """Press and release on the current foreground window, without activating another."""
+    win32api.keybd_event(vk, 0, 0, 0)
+    try:
+        time.sleep(pause)
+    finally:
+        win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
+
+
 class SendInputBackend:
     name = "send_input"
 
@@ -224,10 +233,7 @@ class SendInputBackend:
         if normalized not in KEYS:
             raise ValueError(f"Unsupported key: {key!r}")
         window.activate()
-        vk = KEYS[normalized]
-        win32api.keybd_event(vk, 0, 0, 0)
-        time.sleep(pause)
-        win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
+        tap_key(KEYS[normalized], pause)
 
     def type_text(self, window: GameWindow, text: str, pause: float) -> None:
         raise NotImplementedError("send_input text entry is not implemented yet")

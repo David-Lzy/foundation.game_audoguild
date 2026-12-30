@@ -9,7 +9,7 @@ from typing import Callable
 from .event_actions import EventActions
 from .event_vision import EventView
 from .fleet_control import (
-    RECALL_RECHECK, RECALL_WINDOW, charge_matches, close_station, recall_from_galaxy, select_dispatch,
+    RECALL_RECHECK, RECALL_WINDOW, charge_matches, close_station, leave_joint_setup, recall_from_galaxy, select_dispatch,
 )
 from .levy_vision import JOINT_AP, SOLO_AP, LevyView
 from .tribute_cycle import CAPACITY, CycleError, CycleOptions, CycleSummary, Event, repair_event
@@ -141,11 +141,13 @@ class LevyRunner:
         self.loop.step("战争列表返回", lambda f: LevyView(f).war_back())
         self.loop.wait("返回星图", Frame.repair_view)
 
-    def _close_setup(self) -> None:
-        # This is outside the modal controls. Only dismiss the verified sailing
-        # setup, never an unrelated popup or a purchase dialog.
-        self.loop.step("收起航行选择", lambda f: (460, 470) if LevyView(f).join_setup() else None)
-        self.loop.wait("返回星图", Frame.repair_view)
+    def _skip_joint(self, stage: str) -> bool:
+        # No confirm click reached the game. Let the scheduler recheck the
+        # flagship and run lower-priority jobs instead of reopening this row.
+        leave_joint_setup(self.loop, self.emit)
+        self.retry_star = self.clock() + 8
+        self.emit("levy_join_unavailable", stage=stage)
+        return True
 
     def _select_dispatch(self, *, recall: bool, lead: bool = False) -> bool:
         def selection(v: EventView) -> bool | None:
@@ -223,27 +225,21 @@ class LevyRunner:
             self.loop.wait("联合集结航行页", lambda f: True if LevyView(f).join_setup() else None, 6)
             selected = self._select_dispatch(recall=False)
         except (ObservationTimeout, InputNotSent):
-            # No rally confirmation has been attempted. Only leave a known
-            # navigation screen; never apply this recovery to a submitted order.
-            current = LevyView(self.io.frame())
-            if current.join_setup():
-                self._close_setup()
-            elif current.war_back():
-                self._back()
-            elif not current.ready():
-                raise
-            self.emit("levy_join_unavailable")
-            self.retry_star = self.clock() + 6
-            return False
+            return self._skip_joint("selection")
         if not selected:
-            self._close_setup()
+            leave_joint_setup(self.loop, self.emit)
             return True
         latest_departure = None
         if expires is not None:
-            travel = self.loop.wait("首舰航行时间", lambda f: LevyView(f).sail_seconds(), 4)
+            try:
+                travel = self.loop.wait("首舰航行时间", lambda f: LevyView(f).sail_seconds(), 4)
+            except ObservationTimeout:
+                if not self.options.retry_forever:
+                    raise
+                return self._skip_joint("travel")
             latest_departure = expires - travel
             if self.clock() + 2 >= latest_departure:
-                self._close_setup()
+                leave_joint_setup(self.loop, self.emit)
                 self.emit("levy_too_late")
                 self.unreachable.append(expires)
                 self.retry_star = self.clock() + (0 if len(candidates) > 1 else 6)
@@ -258,8 +254,12 @@ class LevyRunner:
         except InputNotSent:
             self.retry_star = self.clock() + 3
             sent = False
+        except (ObservationTimeout, UnstableControl):
+            if not self.options.retry_forever:
+                raise
+            return self._skip_joint("confirm")
         if not sent:
-            self._close_setup()
+            leave_joint_setup(self.loop, self.emit)
             return True
         self._settle("joint")
         return True

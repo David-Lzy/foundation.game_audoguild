@@ -6,7 +6,7 @@ from typing import Callable
 from .event_actions import EventActions
 from .event_vision import EventView
 from .levy_vision import LevyView
-from .tribute_loop import InputNotSent, ObservationTimeout, TributeLoop
+from .tribute_loop import InputNotSent, ObservationTimeout, Stop, TributeLoop
 from .tribute_loop_vision import Frame, Point
 
 
@@ -17,6 +17,36 @@ RECALL_RECHECK = 60
 def charge_matches(before: int, after: int, cost: int, recovered: int) -> bool:
     """Allow passive regeneration but require an actual debit."""
     return max(1, cost - recovered) <= before - after <= cost
+
+
+def leave_joint_setup(loop: TributeLoop, emit: Callable, *, allowed: Callable[[], bool] = lambda: True) -> None:
+    """Return from an unsubmitted join, including clients that go back to the war list."""
+    def destination(frame: Frame) -> str | None:
+        if frame.repair_view() is not None:
+            return "map"
+        return "list" if LevyView(frame).war_back() else None
+
+    if loop.unverified:
+        raise Stop("出击尚未核实，不能退出联合集结页。")
+    for sample in range(2):
+        frame = loop.io.frame()
+        page = destination(frame)
+        if page:
+            break  # It may have closed by itself during the second read.
+        if not LevyView(frame).join_panel():
+            raise ObservationTimeout("未确认联合集结航行页，不发送 Esc。")
+        if not sample:
+            loop.io.pause(0.2)
+    else:
+        if not allowed():
+            raise ObservationTimeout("已请求收尾，取消恢复操作。")
+        loop.io.escape()
+        emit("levy_join_escape")
+        page = loop.wait("Esc 后回到星图或战争列表", destination, 5)
+    if page == "list":
+        loop.step("退出联合集结列表", lambda f: LevyView(f).war_back(), stabilize=True,
+                  timeout=3, before_click=allowed)
+        loop.wait("退出联合集结后返回星图", Frame.repair_view, 6)
 
 
 def select_dispatch(loop: TributeLoop, selection: Callable[[EventView], bool | None],

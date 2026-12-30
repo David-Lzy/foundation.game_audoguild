@@ -211,6 +211,27 @@ class LevyView:
                     and self.find("sail", (652, 754, 1215, 809))
                     and self.dispatch_ship())
 
+    def join_panel(self) -> bool:
+        """Exit evidence only. Never use it to select a ship or submit a rally."""
+        if self.f.map_search() or self.f.match("setup_title", (508, 140, 1021, 293), 0.87):
+            return False  # The map and the tall lead-rally settings are not this panel.
+        if self.join_setup():
+            return True
+        # An expired sailing panel may no longer pass the dispatch checks.
+        # Bind the short panel's labels to the gold button, not to the screen:
+        # the panel can sit above any of the three slots.
+        button = self.find("join_confirm", (670, 794, 1110, 930), 0.82)
+        if not button or not self.f._colored_button(button.center, gold=True):
+            return False
+        p = button.center
+        rating = self.find("rating", offset(p, (-193, -168, -69, -106)), 0.80) is not None
+        sail = self.find("sail", offset(p, (-80, -110, 70, -48)), 0.80) is not None
+        if not sail and not rating:
+            sail = compact(self.f.line(offset(p, (-63, -98, 53, -65)))).rstrip(":") == "航行時間"
+        if sail and rating:
+            return True
+        return (sail or rating) and self.dispatch_ship() is not None
+
     def sail_seconds(self) -> int | None:
         return seconds(self.f.line((688, 796, 820, 831))) if self.join_setup() else None
 

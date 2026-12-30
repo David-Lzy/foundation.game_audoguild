@@ -16,7 +16,7 @@ import win32gui
 from foundation_assistant.games import GameProfile, get_profile
 from foundation_assistant.tribute_loop_vision import Frame, Point, RALLY_COST, SIZE, TextReader
 from foundation_assistant.vision.screenshot import capture_window
-from foundation_assistant.win.input import get_input_backend
+from foundation_assistant.win.input import get_input_backend, tap_key
 from foundation_assistant.win.window import GameWindow, find_game_window, resize_client_area
 
 if TYPE_CHECKING:
@@ -79,6 +79,7 @@ class RallySetupNotOpened(Stop):
 class LoopIO(Protocol):
     def frame(self) -> Frame: ...
     def pause(self, seconds: float) -> None: ...
+    def escape(self) -> None: ...
     def click(self, point: Point) -> None: ...
     def drag(self, start: Point, end: Point) -> None: ...
 
@@ -163,6 +164,13 @@ class Desktop:
         while (remaining := deadline - time.monotonic()) > 0:
             self.check()
             time.sleep(min(0.15, remaining))
+
+    def _before_escape(self) -> None:
+        self.check()
+
+    def escape(self) -> None:
+        self._before_escape()
+        tap_key(win32con.VK_ESCAPE, 0.06)
 
     def _screen_point(self, point: Point) -> Point:
         if not (0 <= point[0] < SIZE[0] and 0 <= point[1] < SIZE[1]):
@@ -641,18 +649,24 @@ class TributeLoop:
             self.wait("返回星图", Frame.map_search)
             return False
         self.step("行动点旁边的加号", lambda frame: field[0] if ((field := frame.profile()) and field[1]) else None)
-        points, _, bulk = self.wait("获得更多面板的行动点", lambda frame: pane if ((pane := frame.refill()) and pane[0]) else None)
+        points, _, _ = self.wait("获得更多面板的行动点", lambda frame: pane if ((pane := frame.refill()) and pane[0]) else None)
         if points[1] != total:
             raise Stop("个人资料和补体力页面的上限不一致，没用药水。")
         applied = False
         if points[0] < needed and (allow_use is None or allow_use()):
-            if bulk is None:
-                raise Stop("未识别到第一行「使用」左侧的 ×数量，没用药水。")
-            if preview:
-                self.log("已识别第一行「使用」左边的 ×数量按钮，预览没有点击。")
-                return False
-            applied = self.step("第一行左边的 ×数量", lambda frame: self._refill_candidate(frame, total, needed),
-                                before_click=allow_use)
+            # The AP meter can load before the potion list. Only retry
+            # recognition here; an unverified potion click must not be replayed.
+            def candidate(frame: Frame) -> Point | None:
+                return self._refill_candidate(frame, total, needed)
+
+            try:
+                if preview:
+                    self.wait("第一行左边的 ×数量", candidate)
+                    self.log("已识别第一行「使用」左边的 ×数量按钮，预览没有点击。")
+                    return False
+                applied = self.step("第一行左边的 ×数量", candidate, before_click=allow_use, stabilize=True)
+            except ObservationTimeout:
+                raise ObservationTimeout("未稳定识别到第一行「使用」左侧的 ×数量，没用药水。") from None
         if applied:
             self.unverified = True
             self.log("已点一次第一行的 ×数量；核对是否加满，不重复用药。")

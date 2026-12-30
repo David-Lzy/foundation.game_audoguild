@@ -229,6 +229,7 @@ class Replay:
     def __init__(self, initial, *steps, points=(98, 88, 88), **options):
         self.current, self.steps, self.now = initial, deque(steps), 0.0
         self.events, self.clicks, self.records = [], [], []
+        self.escapes = 0
         self.finish = False
         self.loop = TributeLoop(self, clock=lambda: self.now)
         readings = iter(points)
@@ -256,6 +257,11 @@ class Replay:
         expected, self.current = self.steps.popleft()
         assert point == expected
         self.clicks.append(point)
+
+    def escape(self):
+        expected, self.current = self.steps.popleft()
+        assert expected == "esc"
+        self.escapes += 1
 
 
 def returned():
@@ -320,7 +326,7 @@ def test_first_ship_auto_selected_during_dispatch_is_not_toggled(monkeypatch, lo
 @pytest.mark.parametrize("state", ["partial", "multiple", "ignored", "expired", "list"])
 def test_unverified_ship_selection_leaves_known_page_and_continues_solo(state):
     setup = Scene().dispatch()
-    exit_steps = [((460, 470), Scene().star_map())]
+    exit_steps = [("esc", Scene().star_map())]
     if state == "multiple":
         setup.bgr[:, 844:936] = setup.bgr[:, 706:798]
     elif state == "partial":
@@ -354,7 +360,7 @@ def test_lost_dispatch_does_not_dismiss_unknown_page_or_replay_order(error):
 @pytest.mark.parametrize("selected", [False, True])
 def test_f9_while_join_panel_appears_never_selects_or_submits(selected):
     game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
-                  ((1219, 333), Scene().dispatch(selected=selected)), ((460, 470), Scene().star_map()),
+                  ((1219, 333), Scene().dispatch(selected=selected)), ("esc", Scene().star_map()),
                   points=(80, 80))
     game.runner.finish_requested = lambda: (1219, 333) in game.clicks
     assert game.runner.run().reason == "requested" and not game.steps
@@ -365,7 +371,7 @@ def test_too_late_does_not_submit_and_resumes_solo():
     game = Replay(Scene().star_map(star=True),
                   ((1876, 591), Scene().war(timer="01:45")),
                   ((1219, 333), Scene().dispatch(timer="02:00")),
-                  ((460, 470), Scene().star_map(star=True)),
+                  ("esc", Scene().star_map(star=True)),
                   ((1879, 673), Scene().star_map(star=True).target()),
                   ((1124, 713), Scene().star_map(busy=True)), returned())
     assert game.runner.run().solo == 1 and "levy_too_late" in game.events
@@ -394,6 +400,47 @@ def test_ongoing_joint_does_not_bypass_the_price_check():
     assert game.clicks == [(1876, 591), (1219, 333)]
 
 
+@pytest.mark.parametrize("stage", ["selection", "travel", "confirm"])
+def test_failed_join_escapes_once_then_runs_solo_instead_of_reopening_the_row(stage):
+    panel = Scene().dispatch(timer="" if stage == "travel" else "00:46")
+    if stage == "selection":
+        panel.bgr[5:69, 1730:1904] = 0  # no AP icon; cannot select or submit
+        assert not LevyView(panel).join_setup()
+    elif stage == "confirm":
+        panel.lines[(754, 860, 786, 886)] = "50"
+    assert LevyView(panel).join_panel()
+    after = Scene().star_map(star=True)
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
+                  ((1219, 333), panel), ("esc", Scene().war()), ((607, 36), after),
+                  ((1879, 673), Scene().star_map(star=True).target()),
+                  ((1124, 713), Scene().star_map(busy=True)), returned(), retry_forever=True)
+    result = game.runner.run()
+    assert (result.solo, result.joint) == (1, 0) and not game.steps
+    assert game.escapes == game.events.count("levy_join_escape") == 1
+    assert [e["stage"] for e in game.records if e["event"] == "levy_join_unavailable"] == [stage]
+    assert game.clicks.count((1876, 591)) == 1 and (755, 861) not in game.clicks
+    assert [e["activity"] for e in game.records if e["event"] == "round_submitted"] == ["solo"]
+
+
+@pytest.mark.parametrize("missing", ["ap_icon", "dispatch", "sail", "rating", "both_labels"])
+def test_exit_evidence_cannot_authorize_a_join(missing):
+    panel = Scene().dispatch()
+    if missing == "ap_icon":
+        panel.bgr[5:69, 1730:1904] = 0
+    if missing == "dispatch":
+        panel.bgr[946:1033, 693:804] = 0
+    if missing in ("sail", "both_labels"):
+        panel.bgr[769:798, 695:801] = 0
+    if missing in ("rating", "both_labels"):
+        panel.bgr[711:739, 579:666] = 0
+    if missing == "both_labels":
+        assert not LevyView(panel).join_panel()
+        panel.lines[(692, 763, 808, 796)] = "航行時間："
+    view = LevyView(panel)
+    assert view.join_panel() and not view.join_setup()
+    assert view.join_confirm() is None and view.sail_seconds() is None
+
+
 def test_too_far_assembly_does_not_hide_battle_in_another_row():
     both = Scene().war(timer="01:45")
     battle = Scene().war(fighting=True)
@@ -401,7 +448,7 @@ def test_too_far_assembly_does_not_hide_battle_in_another_row():
     both.lines[(1074, 476, 1126, 505)] = "1/16"
     game = Replay(Scene().star_map(star=True),
                   ((1876, 591), both), ((1219, 333), Scene().dispatch(timer="02:15")),
-                  ((460, 470), Scene().star_map(star=True)),
+                  ("esc", Scene().star_map(star=True)),
                   ((1876, 591), both), ((1219, 559), Scene().dispatch()),
                   ((755, 861), Scene().star_map(busy=True)), returned(), points=(98, 68, 68))
     assert game.runner.run().joint == 1 and not game.steps
@@ -1011,12 +1058,13 @@ def test_rejected_input_drops_the_old_target_and_only_sends_one_new_order(monkey
         else:
             blocked = (748, 989) if stage == "ship" else (755, 861)
             navigation.extend([((1219, 333), Scene().dispatch(selected=stage != "ship")),
-                               ((460, 470), Scene().star_map())])
+                               ("esc", Scene().star_map())])
     game = Replay(Scene().star_map(star=stage != "attack"), *navigation,
                   ((1879, 673), Scene().star_map().target()),
                   ((1124, 713), Scene().star_map(busy=True)), returned())
     attempts = reject_three_presses(monkeypatch, game, blocked)
     assert game.runner.run().solo == 1 and len(attempts) == 3 and not game.steps
+    assert game.escapes == (1 if stage in {"ship", "confirm"} else 0)
     assert game.events.count("round_submitted") == 1 and (755, 861) not in game.clicks
 
 

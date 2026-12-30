@@ -24,6 +24,7 @@ from foundation_assistant.tribute_loop import (
 )
 from .event_actions import EventActions
 from .event_vision import EventView
+from .fleet_control import leave_joint_setup
 from foundation_assistant.tribute_loop_vision import Frame, Point, TextReader
 from foundation_assistant.vision.screenshot import capture_window
 from foundation_assistant.win.launch import launch_game
@@ -456,6 +457,14 @@ class CycleDesktop(Desktop):
             # Never return a desktop image captured across a focus change.
         raise CycleError("focus_recovery_failed", "Foreground changed during three captures.")
 
+    def _before_escape(self) -> None:
+        # Do not reactivate the game to send a key based on a stale screenshot.
+        stamp, self._observed_input = self._observed_input, None
+        self._guard_window()
+        if (self._pressed or self._held() or win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000
+                or stamp != self._input_stamp() or not self._foreground()):
+            raise RetryBeforeInput("Input or focus changed before Esc.")
+
     def _before_press(self, point: Point) -> Point:
         self._guard_window()
         if not self._foreground() or self._held():
@@ -522,8 +531,7 @@ class CycleLoop(TributeLoop):
             return pane[1]
         if frame.profile() is not None:
             return frame.profile_close()
-        if (view.join_setup() or view.recall_setup() or view.lead_setup() or frame.search_header()
-                or frame.setup_rally()):
+        if view.recall_setup() or view.lead_setup() or frame.search_header() or frame.setup_rally():
             return (460, 470)
         if view.station() and (back := view.find("galaxy_back", (0, 0, 121, 82), 0.82)):
             return back.center
@@ -541,7 +549,9 @@ class CycleLoop(TributeLoop):
             return False
         delay = min(15, 2 ** min(4, self.failures + 1))
         self.failures += 1
-        self.emit("auto_retry", delay=delay, cause=type(problem).__name__, attempt=self.failures)
+        # Preserve the failed check in the log, not just "ObservationTimeout".
+        diagnostic = {"observation": str(problem)} if isinstance(problem, ObservationTimeout) else {}
+        self.emit("auto_retry", delay=delay, cause=type(problem).__name__, attempt=self.failures, **diagnostic)
         for _ in range(delay):
             self.io.pause(1)
             if self.stopping():
@@ -561,6 +571,12 @@ class CycleLoop(TributeLoop):
                         break
                     frame = self.io.frame()
                     if frame.repair_view() is not None:
+                        self.emit("retry_resumed")
+                        return
+                    if self.options.levy and EventView(frame).join_panel():
+                        if self.unverified:
+                            break
+                        leave_joint_setup(self, self.emit, allowed=lambda: not self.stopping())
                         self.emit("retry_resumed")
                         return
                     if not self._back(frame):
@@ -583,6 +599,13 @@ class CycleLoop(TributeLoop):
             except (Stop, RetryBeforeInput) as problem:
                 self.recover(problem, reading_only=True)
 
+    @staticmethod
+    def _refill_close(frame: Frame) -> Point | None:
+        pane = frame.refill()
+        if pane and pane[0] and pane[0][1] == CAPACITY and pane[2] is not None:
+            return pane[1]
+        return None
+
     def execute(self, runner) -> CycleSummary:
         runner.started = self.clock()
         self.stopping = lambda: bool(runner._reason())
@@ -590,7 +613,15 @@ class CycleLoop(TributeLoop):
         while True:
             try:
                 if not resume:
-                    if self.io.frame().profile() is not None:
+                    # Never submit or spend from an old panel on startup.
+                    first = self.io.frame()
+                    if self.options.levy and self.options.retry_forever and EventView(first).join_panel():
+                        leave_joint_setup(self, self.emit, allowed=lambda: not self.stopping())
+                        first = self.io.frame()
+                    if self._refill_close(first):
+                        self.step("启动前关闭补体力面板", self._refill_close, stabilize=True)
+                        first = self.wait("补体力面板已关闭", lambda f: f if f.profile() or f.map_search() else None)
+                    if first.profile() is not None:
                         self.step("启动前关闭已识别的个人资料页", Frame.profile_close, timeout=25)
                     self.wait("已登录的星图（游戏文字须为繁体中文或 English）", Frame.map_search, 25)
                 return runner.run(resume=resume)
