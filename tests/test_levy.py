@@ -880,6 +880,126 @@ def test_no_short_return_credit_without_all_evidence(case):
     assert "repair_done" not in game.events and not game.steps
 
 
+def pending_join(after, *steps, points=(170,), fighting=False, retry=True):
+    # Use the worker's real pending-order latch as well as its click guards.
+    game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war(fighting=fighting)),
+                  ((1219, 333), Scene().dispatch()), ((755, 861), after), *steps,
+                  points=points, result_timeout=60, retry_forever=retry)
+    cfg = game.runner.options
+    loop = tribute_cycle.CycleLoop(game, game.emit, cfg, clock=lambda: game.now)
+    loop.read_action_points = game.loop.read_action_points
+    game.loop = loop
+    game.runner = LevyRunner(loop, cfg, loop.emit, lambda: game.finish)
+    return game
+
+
+@pytest.mark.parametrize("fighting,retained", [(False, False), (True, True)])
+def test_pending_join_verified_no_charge_resumes_solo_without_replaying(fighting, retained):
+    idle = Scene().star_map(star=True)
+    panel = Scene().dispatch()
+    panel.lines[(1848, 19, 1906, 50)] = "143"
+    exit_steps = [((460, 470), Scene().war()), ((607, 36), idle)] if retained else []
+    ap = 143 if retained else 170
+    game = pending_join(panel if retained else idle, *exit_steps,
+                        ((1879, 673), Scene().star_map(star=True).target()),
+                        ((1124, 713), Scene().star_map(busy=True)), returned(),
+                        points=(ap, ap, ap + 1, ap + 1, ap - 9, ap - 9), fighting=fighting)
+    result = game.loop.execute(game.runner)
+    assert (result.solo, result.joint, result.rallies) == (1, 0, 1)
+    assert not game.steps and not game.escapes and not game.loop.unverified
+    assert game.clicks.count((755, 861)) == 1 and game.now >= 24
+    assert game.events.count("levy_join_back") == len(exit_steps)
+    assert game.events.count("round_no_charge") == game.events.count("levy_verify_idle_miss") == 1
+    assert game.events[:game.events.index("round_no_charge")].count("ap_read") == 4
+    assert [e["activity"] for e in game.records if e["event"] == "round_submitted"] == ["joint", "solo"]
+    assert "auto_retry" not in game.events
+
+
+def test_pending_join_only_dismisses_the_verified_panel_once_and_rechecks_the_map():
+    panel = Scene().dispatch()
+    panel.lines[(1848, 19, 1906, 50)] = "170"
+    game = pending_join(panel, ((460, 470), panel), points=(170, 170, 170, 170, 170))
+    idle, blank = Scene().star_map(), Scene()
+    pause = game.pause
+
+    def animate(duration):
+        pause(duration)
+        if game.now > 24:
+            game.current = idle
+
+    def publish(key, **data):
+        game.emit(key, **data)
+        if key == "ap_read" and game.events.count("ap_read") == 2:
+            game.current = blank  # The profile disappears just before the fleet column returns.
+        if key == "round_no_charge":
+            game.finish = True
+
+    game.loop.publish = publish
+    game.pause = animate
+    result = game.loop.execute(game.runner)
+    assert result.reason == "requested" and not result.rallies
+    assert game.events.count("levy_join_back") == game.events.count("round_no_charge") == 1
+    assert game.clicks == [(1876, 591), (1219, 333), (755, 861), (460, 470)] and not game.escapes
+
+
+def test_pending_join_exit_requires_the_price_and_ap_not_just_the_sailing_panel():
+    panel = Scene().dispatch()
+    assert EventView(panel).open_join_ap() is None
+    panel.lines[(1848, 19, 1906, 50)] = "143"
+    assert EventView(panel).open_join_ap() == 143
+    panel.lines[(754, 860, 786, 886)] = "50"
+    assert EventView(panel).join_panel() and EventView(panel).open_join_ap() is None
+
+
+@pytest.mark.parametrize("during_read", [False, True])
+def test_pending_join_late_departure_still_settles_the_original_order(during_read):
+    game = pending_join(Scene().star_map() if during_read else Scene(),
+                        points=(170, 170, 140, 140) if during_read else (170, 140, 140))
+    busy, idle = Scene().star_map(busy=True), Scene().star_map()
+    pause = game.pause
+
+    def late_departure(duration):
+        pause(duration)
+        if "levy_departed" in game.events:
+            game.current = idle
+        elif "levy_wait_departure" in game.events and (not during_read or game.events.count("ap_read") == 2):
+            assert game.loop.unverified
+            game.current = busy
+
+    game.pause = late_departure
+    result = game.loop.execute(game.runner)
+    assert (result.joint, result.ap) == (1, 140)
+    assert game.events.count("levy_departed") == game.events.count("round_confirmed") == 1
+    assert game.events.count("levy_verify_idle_miss") == int(during_read)
+    assert "round_no_charge" not in game.events and not game.loop.unverified
+    assert game.clicks == [(1876, 591), (1219, 333), (755, 861)] and not game.escapes
+
+
+@pytest.mark.parametrize("case", ["disabled", "finish", "unknown", "weak", "charged", "wrench", "debit"])
+def test_pending_join_never_clears_an_uncertain_order(case):
+    page = Scene().star_map()
+    if case == "unknown":
+        page = Scene()
+    elif case in {"weak", "charged", "finish"}:
+        page = Scene().dispatch(selected=case != "weak")
+        page.lines[(1848, 19, 1906, 50)] = "140" if case == "charged" else "170"
+        assert LevyView(page).join_panel()
+    elif case == "wrench":
+        page.add("map_quick_repair", 122, 304, "tribute_loop")
+    game = pending_join(page, points=(170, 170, 170, 140) if case == "debit" else (170,),
+                        retry=case != "disabled")
+    if case == "finish":
+        game.runner.finish_requested = lambda: "levy_wait_departure" in game.events
+    with pytest.raises(CycleError) as exc:
+        game.loop.execute(game.runner)
+    assert exc.value.code == "levy_not_departed" and game.loop.unverified
+    assert game.events.count("round_submitted") == 1 and not game.escapes
+    assert not {"round_confirmed", "round_no_charge", "auto_retry"}.intersection(game.events)
+    assert game.clicks == [(1876, 591), (1219, 333), (755, 861)]
+    assert ("levy_wait_departure" in game.events) == (case != "disabled")
+    assert (game.now >= 60) == (case in {"unknown", "weak", "charged", "wrench"})
+
+
 def test_joint_can_return_after_480_seconds_without_a_second_submission():
     game = Replay(Scene().star_map(star=True), ((1876, 591), Scene().war()),
                   ((1219, 333), Scene().dispatch()), ((755, 861), Scene().star_map(busy=True)),

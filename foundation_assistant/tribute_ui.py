@@ -132,6 +132,15 @@ TEXT = {
                               "Join not verified. Back on the map. Other tasks continue; checking rallies again in 8s."),
     "levy_too_late": ("已退出集结选择，未提交（航程过长或到点）。", "Left setup without joining: too far or run ending."),
     "levy_departed": ("已看到首舰出发，等待空闲。", "First ship deployed; waiting for idle."),
+    "levy_wait_departure": ("联合集结未见出发（{page}）。只复核本轮，最多再等 {remaining} 秒，不重发。",
+                            "Joint departure not seen ({page}). Watching this order for up to {remaining}s more, without resubmitting."),
+    "join_page_setup": ("选船页", "ship selection"),
+    "join_page_list": ("战争列表", "war list"),
+    "join_page_map": ("星图，待核实首舰", "map, checking ship 1"),
+    "join_page_idle": ("首舰空闲", "ship 1 idle"),
+    "join_page_unknown": ("画面未识别", "unknown screen"),
+    "levy_join_back": ("已点击退出{page}，等星图稳定后核对首舰和体力。",
+                       "Leaving {page}. Waiting for the map to stabilize before checking ship 1 and AP."),
     "levy_wait_return": ("出击已过 {elapsed} 秒，继续观察首舰返航，不重发。",
                          "Sortie in progress for {elapsed}s. Waiting for ship 1 to return without resubmitting."),
     "levy_verify_short_return": ("未捕捉到单打出发标记，但首舰空闲并出现新扳手，复核两次体力。",
@@ -831,6 +840,9 @@ class TributeUI:
             key = row["completion"]
         if kind == "round_submitted" and row.get("activity") in ("solo", "joint", "lead"):
             key = "levy_submit_" + row["activity"]
+        if kind in ("levy_wait_departure", "levy_join_back"):
+            page = "join_page_" + str(row.get("stage", "unknown"))
+            row["page"] = tr(self.lang, page if page in TEXT else "join_page_unknown")
         if kind == "levy_search_retry":
             if row.get("timeouts"):
                 key = "levy_target_timeout"

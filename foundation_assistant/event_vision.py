@@ -144,9 +144,18 @@ class EventView(LevyView):
 
     def open_lead_ap(self) -> int | None:
         """Read the HUD only on the still-open, first-slot 30 AP setup."""
+        return self._dispatch_ap() if self.lead_confirm() else None
+
+    def open_join_ap(self) -> int | None:
+        """A pending Join needs the full first-slot confirmation, not the Esc-only detector."""
+        if self.f.map_search() or self.f.match("setup_title", (508, 140, 1021, 293), 0.87):
+            return None
+        return self._dispatch_ap() if self.join_confirm() else None
+
+    def _dispatch_ap(self) -> int | None:
         # The HUD centres the amount and icon together. With two digits the
         # 21 px icon starts at x=1840, just outside the old right boundary.
-        if not self.lead_confirm() or not self.find("ap_icon", (1800, 5, 1872, 68), 0.82):
+        if not self.find("ap_icon", (1800, 5, 1872, 68), 0.82):
             return None
         amount = compact(self.f.line((1848, 19, 1906, 50)))
         return int(amount) if re.fullmatch(r"[0-9]{1,4}", amount) else None

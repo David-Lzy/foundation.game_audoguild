@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Callable
 
@@ -11,7 +11,7 @@ from .event_vision import EventView
 from .fleet_control import (
     RECALL_RECHECK, RECALL_WINDOW, charge_matches, close_station, leave_joint_setup, recall_from_galaxy, select_dispatch,
 )
-from .levy_vision import JOINT_AP, SOLO_AP, LevyView
+from .levy_vision import JOINT_AP, SOLO_AP, FirstShip, LevyView
 from .tribute_cycle import CAPACITY, CycleError, CycleOptions, CycleSummary, Event, repair_event
 from .tribute_loop import InputNotSent, ObservationTimeout, TributeLoop, UnstableControl
 from .tribute_loop_vision import Frame, Point
@@ -27,6 +27,14 @@ class LevySummary(CycleSummary):
     led: int = 0
     recalls: int = 0
     resynced: int = 0
+
+
+@dataclass
+class _PendingJoin:
+    """Local to one submitted order, never carried over to another rally."""
+    stage: str = ""
+    since: float = 0.0
+    exited: set[str] = field(default_factory=set)
 
 
 class _PriorityChanged(Exception):
@@ -619,16 +627,16 @@ class LevyRunner:
             delay = min(12, delay * 2)
         raise CycleError("levy_ap_mismatch", f"AP: {self.ap} → {after} (cost {cost})")
 
+    def _uncharged_exit(self, ap: int | None) -> Point | None:
+        if ap is None or not math.isfinite(self.ap_checked):
+            return None
+        recovered = math.ceil((self.clock() - self.ap_checked) / 180)
+        return (460, 470) if self.ap <= ap <= self.ap + recovered else None
+
     def _dismiss_unaccepted_lead(self) -> None:
         """Dismiss a retained setup, never re-click the order or assume success."""
         def dismiss(f: Frame) -> Point | None:
-            ap = EventView(f).open_lead_ap()
-            if ap is None or not math.isfinite(self.ap_checked):
-                return None
-            recovered = math.ceil((self.clock() - self.ap_checked) / 180)
-            if self.ap <= ap <= self.ap + recovered:
-                return (460, 470)
-            return None
+            return self._uncharged_exit(EventView(f).open_lead_ap())
 
         self.emit("lead_verify_open", ap_before=self.ap)
         try:
@@ -639,18 +647,83 @@ class LevyRunner:
             raise CycleError("levy_not_departed", str(exc)) from exc
         self.io.pause(0.5)
 
-    def _verify_idle_miss(self) -> int:
-        """No departure or wrench: only prove *no charge*, never a success."""
+    @staticmethod
+    def _clear_idle(v: LevyView, ship: FirstShip | None) -> bool:
+        if not (ship and ship.selected and ship.idle and v.gold()):
+            return False
+        repair = v.f.repair_view()
+        return repair is not None and repair.button is None
+
+    def _join_check(self, watch: _PendingJoin, v: EventView, ship: FirstShip | None, deadline: float) -> bool:
+        """Keep observing this Join. True permits an AP check, never a new order."""
+        def allowed() -> bool:
+            return not self.finishing and not self._reason() and self.clock() < deadline
+
+        if not allowed():
+            raise CycleError("levy_not_departed")
+        if v.map:
+            stage = "idle" if self._clear_idle(v, ship) else "map"
+        elif v.war_back():
+            stage = "list"
+        elif v.join_setup():
+            stage = "setup"
+        else:
+            stage = "unknown"
+        if stage != watch.stage:
+            watch.stage, watch.since = stage, self.clock()
+            self.emit("levy_wait_departure", stage=stage, remaining=max(0, math.ceil(deadline - watch.since)))
+            return False
+        if self.clock() - watch.since < 2:
+            return False
+        if stage == "idle":
+            return True
+        if stage not in {"list", "setup"} or stage in watch.exited:
+            return False
+
+        # An outstanding order must never use the weak pre-submit Esc path.
+        # Only leave a verified list or a retained, uncharged first-slot form.
+        def exit_point(f: Frame) -> Point | None:
+            view = EventView(f)
+            if stage == "list":
+                return None if f.map_search() else view.war_back()
+            return self._uncharged_exit(view.open_join_ap())
+
+        try:
+            if self.loop.step("复核联合集结返回入口", exit_point, stabilize=True,
+                              timeout=1, sample_interval=0.4, before_click=allowed):
+                watch.exited.add(stage)
+                self.emit("levy_join_back", stage=stage)
+        except (ObservationTimeout, InputNotSent):
+            # The form may have vanished while sampling. Reacquire the HUD.
+            watch.since = self.clock()
+        return False
+
+    def _verify_idle_miss(self, *, joint: bool = False) -> int | None:
+        """Prove no charge, or return None if the original Join has just deployed."""
         before_time = self.ap_checked
         previous = self.ap
         self.emit("levy_verify_idle_miss")
 
-        def check_map() -> None:
-            frame = self.io.frame()
+        def idle(frame: Frame) -> bool | None:
             view = LevyView(frame)
-            repair = frame.repair_view()
-            if not (view.ready() and view.gold() and repair and repair.button is None):
+            ship = view.first()
+            if joint and not ship:
+                # The profile close animation can hide the fleet for a few frames.
+                return None
+            if joint and ship and ship.deployed:
+                # Profile reads changed ap_checked, but settlement must still
+                # measure regeneration from the pre-order reading.
+                self.ap_checked = before_time
+                return False
+            if not self._clear_idle(view, ship):
                 raise CycleError("levy_not_departed")
+            return True
+
+        def check_map() -> bool:
+            try:
+                return self.loop.wait("复核空闲首舰和星图", idle, 3, interval=0.25)
+            except ObservationTimeout as exc:
+                raise CycleError("levy_not_departed", str(exc)) from exc
 
         # Sample the idle ship between reads, not just once after waiting.
         # A delayed debit, departure or new wrench invalidates this path.
@@ -658,10 +731,13 @@ class LevyRunner:
             if attempt:
                 for _ in range(6):
                     self.io.pause(0.5)
-                    check_map()
-            check_map()
+                    if not check_map():
+                        return None
+            if not check_map():
+                return None
             after = self._points()
-            check_map()
+            if not check_map():
+                return None
             recovered = math.ceil((self.ap_checked - before_time) / 180)
             if not previous <= after <= self.ap + recovered:
                 raise CycleError("levy_not_departed", f"AP: {self.ap} → {previous} → {after}")
@@ -673,7 +749,8 @@ class LevyRunner:
         start = self.clock()
         self.emit("round_submitted", activity=kind, flagship=1, ap_before=self.ap)
         departed = False
-        idle_miss = False
+        uncharged_ap = None
+        pending_join = _PendingJoin() if kind == "joint" and self.options.retry_forever else None
         idle_since = None
         open_since = None
         panned = False
@@ -687,6 +764,8 @@ class LevyRunner:
             if overdue and self._reason():
                 raise CycleError("levy_unsettled")
             if now >= deadline:
+                if pending_join and not departed:
+                    raise CycleError("levy_not_departed", f"Joint: {pending_join.stage or 'unknown'} ({int(now - start)}s)")
                 if not departed or not self.options.retry_forever or self.finishing or self._reason():
                     raise CycleError("levy_unsettled")
                 overdue = True
@@ -696,11 +775,12 @@ class LevyRunner:
             ship = v.first()
             # The planet panel can obscure the fleet column immediately after
             # joining. Uncover it once; never click Recall or repeat Join.
-            if (kind == "joint" and self.options.retry_forever and not panned and not ship
+            if (pending_join and not panned and not ship
                     and not v.map and now - start >= 2 and self.actions.pan_home(v)):
                 panned = True
                 departure_check = self.clock() + 16
                 idle_since = None
+                pending_join.stage = ""
                 continue
             if kind == "lead" and not departed and self.options.retry_forever and not ship and v.lead_setup():
                 if open_since is None:
@@ -728,22 +808,29 @@ class LevyRunner:
             else:
                 idle_since = None
             if not departed and self.clock() >= departure_check and not fresh:
-                if kind == "solo" and wrench_clear and ship and ship.selected and ship.idle:
-                    idle_miss = True
-                    break
-                if open_since is not None and self.clock() - open_since >= 2:
+                if pending_join:
+                    check_idle = self._join_check(pending_join, v, ship, deadline)
+                elif open_since is not None and self.clock() - open_since >= 2:
                     self._dismiss_unaccepted_lead()
-                    idle_miss = True
-                    break
-                raise CycleError("levy_not_departed")
+                    check_idle = True
+                elif kind == "solo" and wrench_clear and ship and ship.selected and ship.idle:
+                    check_idle = True
+                else:
+                    raise CycleError("levy_not_departed")
+                if check_idle:
+                    uncharged_ap = self._verify_idle_miss(joint=kind == "joint")
+                    if uncharged_ap is not None:
+                        break
+                    departed = True
+                    self.emit("levy_departed")
             if overdue:
                 self.io.pause(1)
             else:
                 self.io.pause(0.1 if not departed and elapsed < 3 else 0.4)
         cost = SOLO_AP if kind == "solo" else JOINT_AP
         before = self.ap
-        if idle_miss:
-            self.ap, outcome = self._verify_idle_miss(), "round_no_charge"
+        if uncharged_ap is not None:
+            self.ap, outcome = uncharged_ap, "round_no_charge"
             if kind == "lead" and self.lead_times:
                 # The setup persisted AND three independent profile reads
                 # verified no debit. Release only this rejected reservation.
@@ -765,7 +852,7 @@ class LevyRunner:
             elif kind == "lead":
                 # A shared AP discrepancy isn't proof that the rally failed.
                 self.retry_lead = self.clock() + 60
-            if not idle_miss:
+            if uncharged_ap is None:
                 self._repair_returned()
             if self.finishing and self.ap >= CAPACITY:
                 raise CycleError("cleanup_limit")

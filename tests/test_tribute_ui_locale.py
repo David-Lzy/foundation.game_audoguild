@@ -230,6 +230,8 @@ def test_active_rallies_opt_in_limit_and_shared_navigation_controls(root):
         app.validate()
         assert "7" in app.status_text["text"]
         assert app._event_text(dict(event="round_submitted", activity="lead"))
+        assert "464" in app._event_text(dict(event="levy_wait_departure", stage="idle", remaining=464))
+        assert app._event_text(dict(event="levy_join_back", stage="setup"))
         assert "17" in app._event_text(dict(event="round_confirmed", solo=1, joint=3, led=17))
         assert "12" in app._event_text(dict(event="auto_retry", delay=12, attempt=2))
         opts = app._settings()
