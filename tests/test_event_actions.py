@@ -270,6 +270,30 @@ def test_deploy_only_prompted_first_slot_then_back_and_resume():
     assert EventView(other).fill_fleet() is None
 
 
+@pytest.mark.parametrize("caption,expected", [
+    ("活動", (1878, 262)), ("活动", (1878, 262)), ("活動禮包", None),
+    ("禮包", None), ("第二賽季", None), ("活動活動", None),
+])
+def test_new_event_art_requires_unique_exact_right_column_caption(caption, expected):
+    label = SimpleNamespace(text=caption, confidence=.954, box=((70, 197), (107, 197), (107, 221), (70, 221)))
+    scene = Scene().star_map()
+    scene.reader = SimpleNamespace(read=lambda *a, **k: [label])
+    assert EventView(scene).activities() == expected
+    scene.reader = SimpleNamespace(read=lambda *a, **k: [label, label])
+    assert EventView(scene).activities() is None
+
+
+@pytest.mark.parametrize("state", ["off_column", "oversized", "busy", "not_selected", "no_map"])
+def test_event_caption_alone_cannot_override_position_or_fleet_guards(state):
+    scene = Scene()
+    if state != "no_map":
+        scene.star_map(busy=state == "busy", selected=state != "not_selected")
+    left, right = {"off_column": (10, 47), "oversized": (53, 126)}.get(state, (70, 107))
+    label = SimpleNamespace(text="活動", confidence=.96, box=((left, 197), (right, 221)))
+    scene.reader = SimpleNamespace(read=lambda *a, **k: [label])
+    assert EventView(scene).activities() is None
+
+
 def test_no_active_list_falls_back_to_solo_without_an_order_or_quota_use():
     empty = Scene().add("flow_tab", 600, 80).add("galaxy_back", 571, 16)
     game = Replay(Scene().star_map().add("events", 1854, 179),

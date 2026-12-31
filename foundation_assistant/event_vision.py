@@ -26,8 +26,19 @@ class DiscoveryRow:
 
 class EventView(LevyView):
     def activities(self) -> Point | None:
-        icon = self.find("events", (1790, 70, 1920, 543), 0.81)
-        return icon.center if icon and self.ready() else None
+        if not self.ready():
+            return None
+        area = (1790, 70, 1920, 543)
+        icon = self.find("events", area, 0.81)
+        if icon:
+            return icon.center
+        # The event artwork rotates (e.g. crown → red skull). Only accept
+        # one exact caption in the right-hand icon column, never a banner.
+        label = self.f._label(area, "活動", "活动")
+        if (not label or not 26 <= label.width <= 50 or not 14 <= label.height <= 32
+                or abs(label.center[0] - 1879) > 12):
+            return None
+        return label.center[0], label.center[1] - 17
 
     def events_back(self) -> Point | None:
         back = self.find("galaxy_back", (0, 0, 710, 95), 0.82)
